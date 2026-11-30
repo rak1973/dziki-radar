@@ -1,0 +1,98 @@
+name: Jednorazowy test dostępu FMP Basic
+on:
+  push:
+    branches:
+      - fmp-access-test
+    paths:
+      - .github/workflows/fmp-access-test.yml
+permissions:
+  contents: read
+jobs:
+  check-access:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Pobierz zatwierdzony kod
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b439df62a95890c42b3fdfa10dda7962f3470a02
+          persist-credentials: false
+      - name: Zbuduj kalendarz NYSE Arca
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from datetime import date, datetime, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          # https://www.nyse.com/trade/hours-calendars
+          now = datetime.now(ZoneInfo("America/New_York")).date()
+          if not date(2026, 11, 30) <= now <= date(2026, 12, 4):
+              raise SystemExit("Data przebiegu wykracza poza zweryfikowany zakres.")
+          closed_days = {date(2026, 9, 7), date(2026, 11, 26)}
+          shortened_day = date(2026, 11, 27)
+          day = date(2026, 9, 1)
+          sessions = []
+          while day <= now:
+              if day.weekday() < 5 and day not in closed_days:
+                  sessions.append({
+                      "date": day.isoformat(),
+                      "close_et": "13:00" if day == shortened_day else "16:00",
+                  })
+              day += timedelta(days=1)
+          Path(os.environ["RUNNER_TEMP"], "fmp-calendar.json").write_text(
+              json.dumps({"sessions": sessions}), encoding="utf-8"
+          )
+          PY
+      - name: Sprawdź dostęp bez ponowień
+        shell: bash
+        env:
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          python3 -B - <<'PY'
+          import contextlib
+          import io
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          import generate_sector_rotation as generator
+
+          class RequestCount:
+              value = 0
+
+              def observe(self, event, args):
+                  if event == "http.client.send":
+                      connection, data = args
+                      if connection.host != "financialmodelingprep.com":
+                          raise RuntimeError("Nieoczekiwany host.")
+                      if data.startswith(b"GET "):
+                          if self.value >= 12:
+                              raise RuntimeError("Wyczerpano limit wysyłek HTTP.")
+                          self.value += 1
+
+          counter = RequestCount()
+          sys.addaudithook(counter.observe)
+          report_stream = io.StringIO()
+          with contextlib.redirect_stdout(report_stream):
+              exit_code = generator.main([
+                  "--calendar", str(Path(os.environ["RUNNER_TEMP"], "fmp-calendar.json")),
+                  "--check-access",
+              ])
+          report = json.loads(report_stream.getvalue())
+          report["http_requests_sent"] = counter.value
+          if "symbols" not in report:
+              report["symbols"] = {
+                  symbol: {"status": "skipped", "matched_sessions": 0}
+                  for symbol in generator._SYMBOLS
+              }
+          rendered = json.dumps(report, ensure_ascii=False, allow_nan=False)
+          print(rendered)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write("### Dostęp do FMP Basic\n\n```json\n" + rendered + "\n```\n")
+          raise SystemExit(exit_code)
+          PY
