@@ -169,17 +169,40 @@ class GenerateSectorRotationTests(unittest.TestCase):
                 self.assertEqual((code, report["status"]), (1, "input_error"))
         self.transport.assert_not_called()
 
-    def test_refuses_git_directory_and_symlink_without_requests(self):
+    def simulated_git_directory(self):
         git_tree = self.output.parent / "repo"
         git_tree.mkdir()
         (git_tree / ".git").touch()
-        alias = self.output.parent / "alias"
-        alias.symlink_to(git_tree, target_is_directory=True)
-        self.output.symlink_to(self.calendar)
-        for path in (self.output, alias / self.output.name, Path(__file__).parent / self.output.name):
-            code, report = self.run_generator("--output", str(path))
-            self.assertEqual((code, report["status"]), (1, "input_error"))
+        return git_tree
+
+    def make_symlink(self, link, target, *, target_is_directory=False):
+        try:
+            link.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as error:
+            if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows: brak uprawnienia do tworzenia dowiązań (WinError 1314).")
+            raise
+
+    def assert_rejects_output_without_requests(self, path):
+        code, report = self.run_generator("--output", str(path))
+        self.assertEqual((code, report["status"]), (1, "input_error"))
         self.transport.assert_not_called()
+
+    def test_refuses_git_directory_without_requests(self):
+        git_tree = self.simulated_git_directory()
+        for directory in (git_tree, Path(__file__).parent):
+            with self.subTest(directory=directory):
+                self.assert_rejects_output_without_requests(directory / self.output.name)
+
+    def test_refuses_directory_symlink_into_git_without_requests(self):
+        git_tree = self.simulated_git_directory()
+        alias = self.output.parent / "alias"
+        self.make_symlink(alias, git_tree, target_is_directory=True)
+        self.assert_rejects_output_without_requests(alias / self.output.name)
+
+    def test_refuses_output_file_symlink_without_requests(self):
+        self.make_symlink(self.output, self.calendar)
+        self.assert_rejects_output_without_requests(self.output)
 
     def test_failed_replace_preserves_snapshot_and_cleans_temporary_file(self):
         self.output.write_bytes(b'{"as_of_session":"2026-11-25"}\n')
