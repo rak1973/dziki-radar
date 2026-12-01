@@ -186,7 +186,7 @@
         }
     }
 
-    async function load(file) {
+    async function load(read) {
         const current = ++requestId;
         snapshot = null;
         selectedId = null;
@@ -195,7 +195,7 @@
         element('rotation-content').setAttribute('aria-busy', 'true');
         feedback('info', 'Odczyt i sprawdzanie lokalnego pliku…');
         try {
-            const data = await model.readSnapshot(file);
+            const data = await read();
             if (current === requestId) showSnapshot(data, false);
         } catch (error) {
             if (current === requestId) feedback('attention', error.message);
@@ -207,7 +207,7 @@
     element('snapshot').addEventListener('change', event => {
         const [file] = event.target.files;
         event.target.value = '';
-        if (file) void load(file);
+        if (file) void load(() => model.readSnapshot(file));
     });
     element('demo').addEventListener('click', () => {
         ++requestId;
@@ -216,4 +216,23 @@
     });
     renderLegend();
     render();
+
+    const local = /^#local=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+    if (location.protocol === 'http:' && location.hostname === '127.0.0.1' && local) {
+        history.replaceState(null, '', location.pathname + location.search);
+        void load(async () => {
+            let response;
+            try {
+                response = await fetch('/private-snapshot', {
+                    headers: {'X-Dziki-Token': local[1]}, cache: 'no-store', credentials: 'omit',
+                });
+            } catch {
+                throw new Error('Nie można odczytać lokalnej migawki. Wybierz JSON ręcznie.');
+            }
+            if (!response.ok) {
+                throw new Error('Brak dostępnej migawki. Użyj Aktualizuj Radar lub wybierz JSON ręcznie.');
+            }
+            return model.readSnapshot(await response.blob());
+        });
+    }
 })();

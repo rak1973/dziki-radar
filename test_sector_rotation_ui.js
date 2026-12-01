@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const {execFileSync} = require('node:child_process');
-const {readFile} = require('node:fs/promises');
+const {mkdtemp, readFile, rm, writeFile} = require('node:fs/promises');
+const {tmpdir} = require('node:os');
 const path = require('node:path');
 const model = require('./rotation-model');
 
@@ -175,5 +176,55 @@ test('Chromium: lokalny plik, mapa, ranking, szczegóły i obsługa błędu bez 
         assert.deepEqual(external, []);
     } finally {
         await browser.close();
+    }
+});
+
+test('Chromium: skrót automatycznie czyta prywatną migawkę przez localhost', {timeout: 20000}, async () => {
+    const {chromium} = require('playwright');
+    const {spawn} = require('node:child_process');
+    const {once} = require('node:events');
+    const {createInterface} = require('node:readline');
+    const directory = await mkdtemp(path.join(tmpdir(), 'dziki-radar-test-'));
+    let browser;
+    let server;
+    let closed;
+    try {
+        await writeFile(path.join(directory, 'sector_rotation.json'), syntheticSnapshot());
+        server = spawn(process.env.PYTHON || 'python3', ['-B', '-u', '-c', `
+import sys
+from pathlib import Path
+from radar_local import _Viewer
+with _Viewer(Path(sys.argv[1])) as server:
+    print(f'{server.origin}/sector-rotation.html#local={server.token}', flush=True)
+    server.serve_forever()
+`, directory], {cwd: __dirname});
+        const lines = createInterface({input: server.stdout});
+        closed = once(server, 'close');
+        const [url] = await Promise.race([
+            once(lines, 'line'),
+            closed.then(() => { throw new Error('Lokalny serwer testowy zakończył pracę.'); }),
+        ]);
+        browser = await chromium.launch({executablePath: process.env.CHROMIUM || undefined});
+        const page = await browser.newPage();
+        const origin = new URL(url).origin;
+        const external = [];
+        await page.route('**/*', route => {
+            if (new URL(route.request().url()).origin === origin) return route.continue();
+            external.push(route.request().url());
+            return route.abort();
+        });
+        await page.goto(url);
+        await page.waitForFunction(() => document.getElementById('coverage').textContent === '11/11 RS · 11/11 wolumen');
+        assert.equal(new URL(page.url()).hash, '');
+        assert.deepEqual(await page.locator('#dominant strong').allTextContents(), ['XLB', 'XLE', 'XLI']);
+        assert.equal(await page.evaluate(async () => (await fetch('/private-snapshot')).status), 403);
+        assert.deepEqual(external, []);
+    } finally {
+        if (browser) await browser.close();
+        if (server) {
+            server.kill();
+            await closed;
+        }
+        await rm(directory, {recursive: true, force: true});
     }
 });
