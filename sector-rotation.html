@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Rotacja kapitału · Dziki Radar</title>
+  <link rel="stylesheet" href="sector-rotation.css">
+  <script defer src="rotation-model.js"></script>
+  <script defer src="sector-rotation.js"></script>
+</head>
+<body>
+  <header class="topbar"><nav class="frame" aria-label="Nawigacja">
+    <a class="brand" href="index.html"><span aria-hidden="true">◉</span> Dziki Radar</a>
+    <a class="back" href="index.html">← Wróć do Radaru</a>
+  </nav></header>
+  <main class="frame">
+    <header class="hero">
+      <div>
+        <h1>Rotacja kapitału<span>.</span></h1>
+        <p>11 sektorów USA na tle SPY</p>
+      </div>
+      <div class="actions">
+        <label for="snapshot" class="file-label">Wczytaj lokalny JSON <span aria-hidden="true">↗</span></label>
+        <input id="snapshot" type="file" accept=".json,application/json">
+        <button id="demo" type="button" class="secondary">Pokaż przykład</button>
+      </div>
+    </header>
+    <section class="summary" aria-label="Stan migawki">
+      <div><span>Ostatnia sesja w pliku</span><strong id="session">—</strong></div>
+      <div><span>Pokrycie sektorów · RS / wolumen</span><strong id="coverage">—</strong></div>
+      <div><span>Aktualność · czas Nowego Jorku</span><strong id="freshness">Brak migawki</strong></div>
+    </section>
+    <section id="feedback" class="feedback" role="status" aria-live="polite">
+      <span class="rooster" aria-hidden="true">🐓<span></span></span>
+      <span id="feedback-text">Wybierz plik sector_rotation.json z dysku. Plik pozostaje w przeglądarce.</span>
+    </section>
+    <div id="rotation-content" class="dashboard" aria-busy="false">
+      <section class="panel map" aria-labelledby="map-title">
+        <div class="panel-header"><div>
+          <h2 id="map-title">Mapa sektorów</h2>
+          <p>Siła względna wobec SPY · p.p.</p>
+        </div><span class="benchmark">SPY</span></div>
+        <table class="heatmap" aria-label="Siła względna sektorów GICS">
+          <thead><tr><th scope="col">Sektor</th><th scope="col">5 sesji</th><th scope="col">10 sesji</th><th scope="col">20 sesji</th></tr></thead>
+          <tbody id="sectors"></tbody>
+        </table>
+        <ul class="legend" id="legend" aria-label="Progi temperatury RS w punktach procentowych"></ul>
+      </section>
+      <aside class="sidebar" aria-label="Ranking i szczegóły">
+        <section class="panel ranking">
+          <div class="panel-header"><h2>Ranking sektorów</h2></div>
+          <div class="ranking-body">
+            <h3>Sektory dominujące</h3><div id="dominant"></div>
+            <h3>Sektory wschodzące</h3><div id="emerging"></div>
+          </div>
+        </section>
+        <section class="panel detail" id="detail" aria-labelledby="sector-title">
+          <div class="panel-header"><h2 id="sector-title" tabindex="-1">Szczegóły sektora</h2></div>
+          <div id="sector-detail"><p>Wybierz sektor na mapie.</p></div>
+        </section>
+      </aside>
+    </div>
+    <footer>Siła względna i zmiany wolumenu są wskaźnikami pośrednimi. Nie mierzą bezpośrednio przepływów kapitału. Wiek migawki jest liczony w dniach kalendarzowych.</footer>
+  </main>
+</body>
+</html>
