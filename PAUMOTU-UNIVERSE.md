@@ -203,3 +203,53 @@ użyteczne wyniki endpointów, a ponowne sprawdzenie obejmie te problematyczne.
 Główny katalog i zasady jego kompletności pozostają bez zmian. Pliki
 odzyskiwania nie zawierają wartości finansowych ani klucza. Zachowaj je
 w prywatnym katalogu.
+
+## Etap 2.5 — integracja odzyskanych akcji
+
+Integracja działa offline i korzysta z istniejących plików
+`paumotu_universe_resolution.json`, `paumotu_recovery_progress.json`
+oraz `paumotu_recovered_candidates.json` w lokalnym katalogu
+`%LOCALAPPDATA%\DzikiRadar\dane`. Sprawdza zgodność listy kandydatów,
+postępu i eksportu odzyskanych akcji. Plik `paumotu_universe.json`,
+jeśli istnieje, służy jako baza tylko do odczytu. Integracja nie potrzebuje
+klucza API.
+
+1. Pobierz i rozpakuj aktualny kod gałęzi `radar-1-4-test`.
+   W folderze z plikiem `paumotu_integration.py` wpisz w pasku adresu
+   Eksploratora `powershell` i naciśnij Enter.
+2. Uruchom podgląd. Wyświetli zbiorcze liczby i nie zapisze plików.
+
+   ```powershell
+   $python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+   & $python -B .\paumotu_integration.py
+   ```
+
+3. Jeśli podgląd jest zgodny z oczekiwaniami, uruchom zapis i potwierdź
+   go wpisując `TAK`.
+
+   ```powershell
+   & $python -B .\paumotu_integration.py --apply
+   ```
+
+Jeśli podgląd zgłasza brak katalogu bazowego, liczby z wcześniejszej
+diagnostyki nie pozwalają odtworzyć pełnej listy uzgodnionych spółek.
+Możesz zapisać osobny katalog roboczy zawierający tylko odzyskane akcje
+bez konfliktów. Flaga poniżej wymaga tego samego potwierdzenia `TAK`.
+
+```powershell
+& $python -B .\paumotu_integration.py --apply --allow-recovered-only
+```
+
+Wynik znajdziesz jako `paumotu_universe_working.json` w katalogu danych.
+Przed zmianą istniejącego katalogu roboczego program zapisuje jego
+poprzednią wersję w `paumotu_universe_working.previous.json`. Każdy zapis
+jest atomowy. Aby wrócić do poprzedniego wyniku, zamknij narzędzia PAUMOTU,
+zachowaj kopię bieżącego pliku i skopiuj plik `.previous.json` pod nazwę
+`paumotu_universe_working.json`.
+
+Prywatna sekcja `decisions` zawiera m.in. niedostępne notowania wraz ze
+stanem ostatnich sprawdzeń i konfliktowe przypadki do weryfikacji.
+Potwierdzone pozycje mają pochodzenie i datę weryfikacji. Kapitalizacja,
+sektor, branża i kraj pozostają puste, jeśli etap odzyskiwania ich nie
+ustalił. `coverage_complete` pozostaje `false`; zakres tej integracji
+obejmuje kandydatów z etapu 2.4. Przechowuj oba pliki lokalnie.
