@@ -342,3 +342,135 @@ dokumentów. Testy syntetyczne uruchom poleceniem z etapu 3.2c.
 
 Ranking pozostaje wskazówką do ręcznej weryfikacji. Zapisane wcześniej
 dowody i zasady punktacji `organic_growth_v1` pozostają bez zmian.
+
+## Etap 3.2e — pamięć historyczna przedsiębiorstwa
+
+Pamięć używa SQLite z biblioteki standardowej Pythona. Zapisuje dane
+lokalnie w `%LOCALAPPDATA%\DzikiRadar\dane\dziki_analityk_memory.sqlite3`.
+Identyfikatorem przedsiębiorstwa jest SEC CIK. Polecenie sprawdza
+giełdę, symbol, opcjonalną klasę i serię w PAUMOTU oraz zgodność
+tożsamości z zapisanym raportem Analityka. Ten sam emitent może być
+odczytany przez różne poprawnie powiązane klasy akcji. Import i podgląd
+działają offline. Sam ranking dokumentów nie zapisuje wpisów w pamięci.
+
+### Windows 10
+
+W folderze z aktualnym kodem otwórz PowerShell i uruchom testy syntetyczne.
+Korzystają z tymczasowych baz, również podczas testu importu i podglądu.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_company_memory test_organic_source_ranking test_dziki_analityk_sources test_organic_growth test_dziki_analityk
+```
+
+Aby odczytać istniejącą pamięć MDLZ z użyciem zapisanego raportu SEC:
+
+```powershell
+& $python -B .\dziki_analityk_memory.py MDLZ --exchange NASDAQ
+```
+
+Można dodać np. `--kind scope_comparability`, `--known-on 2026-09-30`
+lub `--history`. Pusta lista oznacza brak zapisanych wpisów dla
+danego odczytu. Podgląd nie tworzy bazy.
+
+Aby wprowadzić własne wpisy, przygotuj prywatny plik
+`dziki_analityk_memory_import.json` w katalogu danych. Wprowadź CIK z raportu
+wybranej spółki, sprawdź źródła i użyj polecenia z `--import-records`:
+
+```powershell
+& $python -B .\dziki_analityk_memory.py MDLZ --exchange NASDAQ --import-records
+```
+
+Wpisz `TAK`, aby zapisać pakiet. Poniższe wartości są syntetyczne.
+Przykład pokazuje kandydaturę do weryfikacji:
+
+```json
+{
+  "schema_version": 1,
+  "cik": 123,
+  "entries": [{
+    "kind": "acquisition",
+    "subject": "synthetic-business",
+    "assertion": "candidate",
+    "status": "pending",
+    "knowledge_date": "2026-11-15",
+    "summary": "Raport wskazuje finalizację. Data rozpoczęcia konsolidacji wymaga sprawdzenia.",
+    "details": {
+      "counterparty_or_business": "Synthetic Business",
+      "announced_on": "2025-03-01",
+      "closed_on": "2025-07-01",
+      "consolidation_on": null
+    },
+    "sources": [{
+      "url": "https://example.org/report.htm",
+      "published_on": "2026-11-01",
+      "quote": "The transaction closed on July 1, 2025.",
+      "locator": "Note 3, p. 31",
+      "document_id": "id-z-lokalnego-raportu"
+    }]
+  }]
+}
+```
+
+### Kontrakt wpisów i historia
+
+| `kind` | `details` |
+| --- | --- |
+| `acquisition`, `divestiture` | `counterparty_or_business`, daty `announced_on`, `closed_on`, `consolidation_on`, `deconsolidation_on` lub `null`. |
+| `structure_change`, `segment_change`, `organic_methodology` | Opisy `previous` i `new`, opcjonalne daty `effective_from` i `effective_until`. |
+| `revenue_impact` | `transaction_subject`, `period` z `start` i `end`, `value` jako tekst dziesiętny oraz `unit` (waluta, `percent` albo `pp`). Nieznane liczba i jednostka pozostają puste. |
+| `scope_comparability` | `current` i `previous` z `start` i `end`, oraz `assessment` o wartości `comparable`, `not_comparable` albo `unknown`. |
+
+`assertion` rozdziela `fact` (status `verified`), `candidate`
+(`pending` lub `rejected`), `interpretation` (`pending`, `reviewed`
+lub `rejected`) i `unknown` (status `unknown`). Fakty i kandydatury
+wymagają cytatów. Statusy `verified`, `reviewed` i `rejected`
+wymagają obiektu `review` z datą `on`, osobą `by` i uzasadnieniem
+`reason`. Zgodność cytatu z dokumentem i wniosek potwierdza człowiek.
+
+`knowledge_date` to udokumentowany dzień dostępności wpisu wraz z jego
+statusem. Musi uwzględniać daty publikacji i przeglądu. SQLite rejestruje
+niezależnie rzeczywisty moment zapisu w `recorded_at`. Filtr
+`--known-on` używa daty dostępności, więc także historyczne dane
+wprowadzone dziś mogą pojawić się w starszej migawce. Identyczny pakiet
+można wczytać ponownie bez duplikatów. Aby skorygować status lub treść,
+dodaj nowy wpis z `supersedes` wskazującym ID poprzedniego wpisu z tego
+samego tematu. Bez jawnej rewizji konkurencyjne twierdzenia pozostają
+widoczne. Transakcja SQLite zapisuje cały pakiet lub wycofuje go w całości.
+
+`CompanyMemory.snapshot(cik, known_on=..., kind=..., history=...)` zwraca
+wersjonowaną strukturę zawierającą wpisy i źródła dla dowolnego kryterium
+Analityka. Baza nie wyprowadza wniosku o porównywalności z samego upływu
+czasu, w tym z faktu, że od przejęcia minęło ponad 12 miesięcy. Ocenę
+porównywalności zapisuje się jako osobne twierdzenie dla danych okresów.
+Pamięć nie zasila jeszcze automatycznie punktacji.
+
+### Granica przyszłej warstwy AI
+
+Przepływ danych będzie prowadził od dokumentu przez ranking i migawkę
+pamięci do propozycji interpretacji modelu. Propozycja powinna wskazywać
+CIK, okresy, ID źródeł i cytaty oraz jawnie sygnalizować sprzeczności
+i braki. Wynik modelu trafia jako kandydatura lub interpretacja do
+kontroli człowieka. Zweryfikowany dowód może następnie trafić do
+deterministycznego silnika. W tym etapie nie ma klienta AI ani wywołań
+sieciowych.
+
+Projekt późniejszej integracji obejmuje następujące reguły:
+
+- Miesięczny budżet to 10 USD, ostrzeżenie pojawia się przy 8 USD, a
+  nowe płatne wywołanie jest blokowane, gdy koszt rozliczony plus koszty
+  zarezerwowane plus przewidywany koszt kolejnego wywołania osiągną
+  9,60 USD. Sprawdzenie i rezerwacja będą jedną transakcją SQLite.
+- Estymata będzie obejmować wejście, maksymalne wyjście i obowiązujący
+  cennik modelu. Księga kosztów zachowa miesiąc rozliczeniowy dostawcy,
+  ID żądania, wersję cennika, oszacowanie, zużycie i koszt rozliczony.
+  Kwoty będą liczone w całkowitych jednostkach poniżej centa.
+  Po niepewnym wyniku rezerwacja pozostanie do rozliczenia przed ponowieniem.
+- Dopasowanie zapisanej analizy zostanie sprawdzone przed rezerwacją.
+  Klucz zawiera CIK, okresy, skróty dokumentów i migawki pamięci oraz
+  wersje modelu, instrukcji i schematu. Zmiana wejścia lub wersji wymaga
+  nowej analizy. Ponowne użycie wyniku nie daje mu statusu faktu.
+- Automatyczne doładowanie pozostaje wyłączone w ustawieniach konta
+  dostawcy. Wysyłka materiału w przyszłości wymaga jawnego uruchomienia
+  i wyboru zakresu dokumentów. Sekrety i niepotrzebne dane pozostają
+  w lokalnym środowisku.
