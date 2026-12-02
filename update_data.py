@@ -14,6 +14,7 @@ from pathlib import Path
 
 import requests
 
+from finance_calculations import growth_pct
 from score_finance import evaluate_financial_health
 
 SYMBOLS = ("IONQ", "BKSY", "RKLB", "QNC", "XNDU", "ONDS", "RGTI", "QBTS", "RDW", "VRT")
@@ -97,12 +98,6 @@ def same_quarter_last_year(quarters):
         if 350 <= distance <= 380:
             return item
     return None
-
-
-def growth_pct(current, previous):
-    if previous is None or previous <= 0 or current is None:
-        return None
-    return round((current / previous - 1) * 100, 2)
 
 
 def empty_card(symbol, status, reason):

@@ -94,8 +94,9 @@ jest skalowany do 100 punktów.
 - `score_finance.py` dostarcza dotychczasowe trzy wskaźniki kondycji finansowej
   po 4 pkt, w tym obliczanie CFO TTM. Ocena zachowuje status wstępny.
   Dla pozostałych pięciu komponentów etap 3.1 nie dodaje progów punktowych.
-- `update_data.py` dostarcza istniejące obliczenie procentowej zmiany
-  przychodów. Pobieranie SEC i generowanie publicznych kart pozostają osobne.
+- `finance_calculations.py` udostępnia obliczenie zmiany przychodów dla
+  Dzikiego Analityka i `update_data.py`. Lokalna analiza i jej testy działają
+  bez pakietu `requests`.
 - `fmp_client.py` udostępnia klienta z walidacją i budżetem zapytań do
   późniejszej integracji. Etap 3.1 nie uruchamia klienta ani odczytu klucza DPAPI.
 - Katalog prywatny, normalizację symboli i zapis atomowy zapewniają mechanizmy

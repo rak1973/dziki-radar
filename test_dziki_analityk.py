@@ -158,8 +158,7 @@ class AnalystTests(unittest.TestCase):
                 json.dumps(packet(financial_health=health(assets=100, liabilities=100, cashflow=False))),
                 encoding='utf-8',
             )
-            with (redirect_stdout(io.StringIO()), patch('socket.create_connection', side_effect=AssertionError),
-                  patch('requests.Session.request', side_effect=AssertionError),
+            with (redirect_stdout(io.StringIO()), patch('socket.socket', side_effect=AssertionError),
                   patch('radar_local._read_key', side_effect=AssertionError)):
                 args = ['SYN-A', '--exchange', 'NYSE', '--as-of', DAY, '--use-evidence']
                 self.assertEqual(analyst.main(args), 0)

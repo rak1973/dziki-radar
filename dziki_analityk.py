@@ -4,13 +4,13 @@ from datetime import date
 from fractions import Fraction
 from math import isfinite
 
+from finance_calculations import growth_pct
 from generate_sector_rotation import _ArgumentParser
 from paumotu_integration import WORKING
 from paumotu_recovery import _read_optional
 from paumotu_universe import EXCHANGES, UniverseError, _private_path, _save_json, _symbol
 from radar_local import LocalError, _update_lock
 from score_finance import FORMULARZE, METRYKI, _cashflow_ttm, evaluate_financial_health
-from update_data import growth_pct
 
 
 WEIGHTS = {
