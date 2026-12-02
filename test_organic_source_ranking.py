@@ -60,8 +60,8 @@ class RankingTests(unittest.TestCase):
             'Organic sales increased 10% for the quarter and 8% for the full year ended September 30, 2026.',
             'Consolidated organic sales growth was 10% for the nine months ended September 30, 2026.',
         ])
-        self.assertTrue(all(row['period_end'] is None for row in rows))
-        self.assertEqual({row['category'] for row in rows}, {'annual', 'unknown', 'other'})
+        by_category = {row['category']: row['period_end'] for row in rows}
+        self.assertEqual(by_category, {'annual': None, 'unknown': None, 'nine_months': '2026-09-30'})
 
     def test_possible_conflicts_only_for_same_explicit_period_and_scope(self):
         other = CLAIM.replace('7.3%', '9.2%')
@@ -72,6 +72,87 @@ class RankingTests(unittest.TestCase):
         report = rank_documents([document('one', [CLAIM]), document('two', [other, prior_year, forecast, weak, segment])])
         conflict = {row['excerpt'] for row in report['ranked_fragments'] if row.get('possible_conflict')}
         self.assertEqual(conflict, {CLAIM, other})
+
+    def test_argentina_threshold_group_preserves_variants_below_actual_results(self):
+        notes = [
+            'Organic Net Revenue excludes the impact of price increases exceeding 26% in Argentina.',
+            'In Argentina, Organic Net Revenue excludes price increases above 26%.',
+            'Price increases greater than 26.0% in Argentina were excluded from Organic Net Revenue.',
+        ]
+        actual = ('In the first quarter of 2026, total company Organic Net Revenue grew 4.1% '
+                  'and reported revenue rose 7.8%.')
+        rows = rank_documents([document(str(index), [note, actual]) for index, note in enumerate(notes)])
+        self.assertEqual(len(rows['ranked_fragments']), 2)
+        result, threshold = rows['ranked_fragments']
+        self.assertEqual((result['content_type'], result['percentages'], result['fiscal_quarter']),
+                         ('actual_result', ['4.1'], '2026-Q1'))
+        self.assertEqual(result['context_percentages'], ['4.1', '7.8'])
+        self.assertEqual((threshold['content_type'], threshold['percentages']), ('methodology', []))
+        self.assertEqual({source['excerpt'] for source in threshold['sources']}, set(notes))
+
+    def test_table_columns_and_section_periods_remain_separate(self):
+        html = """
+        <h2>Consolidated Results</h2>
+        <table><tr><th>Measure</th><th>Quarter ended December 31, 2025</th>
+        <th>Full year ended December 31, 2025</th></tr>
+        <tr><td>Organic Net Revenue growth</td><td>3.1%</td><td>5.2%</td></tr></table>
+        <h2>2026 Outlook</h2><p>Organic Net Revenue growth is projected at 7%.</p>
+        <h2>Company-wide first quarter of 2026</h2><p>Organic Net Revenue grew 4%.
+        This measure excludes acquisitions.</p>
+        """
+        rows = candidate_fragments(sources._parse_html(html).passages)
+        quarter, = [row for row in rows if row['percentages'] == ['3.1']]
+        annual, = [row for row in rows if row['percentages'] == ['5.2']]
+        named, = [row for row in rows if row['percentages'] == ['4']]
+        projected, = [row for row in rows if 'projected' in row['excerpt']]
+        self.assertEqual((quarter['duration'], quarter['period_end']), ('quarter', '2025-12-31'))
+        self.assertEqual((annual['duration'], annual['period_end']), ('annual', '2025-12-31'))
+        self.assertEqual(named['fiscal_quarter'], '2026-Q1')
+        self.assertIn('excludes acquisitions', named['context']['after'])
+        self.assertEqual(projected['content_type'], 'forecast')
+
+    def test_period_from_previous_sentence_in_same_paragraph(self):
+        passage = ('Total company net revenues rose in the fourth quarter of 2025. '
+                   'Organic Net Revenue increased 6%.')
+        [result] = candidate_fragments([passage])
+        self.assertEqual((result['fiscal_quarter'], result['period_source']), ('2025-Q4', 'previous_sentence'))
+        self.assertIsNone(result['period_end'])
+
+    def test_shortlist_reserves_four_quarters_and_ttm_candidates(self):
+        periods = ['fourth quarter of 2025', 'first quarter of 2026', 'second quarter of 2026',
+                   'third quarter of 2026']
+        rows = [f'Total company organic net revenue grew {index + 2}% in the {period}.'
+                for index, period in enumerate(periods)]
+        rows += [f'Total company organic net revenue grew {index}% in the third quarter of 2026.'
+                 for index in range(10, 40)]
+        rows += [
+            'Group-wide organic net revenue increased 11% for the trailing twelve months ended September 30, 2026.',
+            'Consolidated comparable organic revenues reconciliation for the full year was USD 100 million versus USD 90 million.',
+            'For six months ended June 30, 2026, organic net revenue grew 13%.',
+            'The company reaffirms organic sales growth of 5% for 2026.',
+        ]
+        report = rank_documents([document('one', rows)])
+        shortlist = report['shortlist']
+        self.assertEqual(len(shortlist), 20)
+        self.assertEqual({row['fiscal_quarter'] for row in shortlist if row['fiscal_quarter']},
+                         {'2025-Q4', '2026-Q1', '2026-Q2', '2026-Q3'})
+        self.assertEqual({row['duration'] for row in shortlist if row['ttm_candidate']}, {'ttm', 'annual'})
+        self.assertTrue(all(row['ttm_comparability'] == 'requires_review' for row in shortlist
+                            if row['ttm_candidate']))
+        full = {row['excerpt']: row for row in report['ranked_fragments']}
+        self.assertEqual(full[rows[-1]]['category'], 'forecast')
+        self.assertIsNone(full[rows[-2]]['ttm_candidate'])
+
+    def test_encoding_headers_meta_bom_and_legacy_mojibake(self):
+        sentence = 'Mondelēz – “organic net revenue”'
+        self.assertEqual(sources._decode_document(sentence.encode('utf-8-sig'), 'text/html'), sentence)
+        self.assertEqual(sources._decode_document(sentence.encode('utf-16'), 'text/html'), sentence)
+        markup = '<meta charset="windows-1252"><p>Mondeléz – “organic net revenue”</p>'
+        self.assertEqual(sources._decode_document(markup.encode('cp1252'), 'text/html'), markup)
+        self.assertEqual(sources._decode_document(markup.encode('cp1252'),
+                                                 'text/html; charset=windows-1252'), markup)
+        self.assertEqual(sources._parse_html('MondelÄ“z â€“ organic').text, 'Mondelēz – organic')
+        self.assertIn('�', sources._parse_html('broken � text').text)
 
     def test_reprocess_cli_is_offline_and_preserves_approved_package(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {'LOCALAPPDATA': temporary}):

@@ -1,5 +1,6 @@
 """Lokalne pozyskiwanie i jawne zatwierdzanie dowodów wzrostu organicznego."""
 
+import codecs
 import hashlib
 import http.client
 import json
@@ -68,14 +69,32 @@ class DocumentHTML(HTMLParser):
         self.rows = []
         self.row = None
         self.hidden = None
+        self.heading = None
+        self.structure = {}
+        self.table_headings = []
+        self.table_level = 0
+        self.cells = None
+        self.cell = None
+        self.row_start = None
 
     def handle_starttag(self, tag, attrs):
         if tag in ('script', 'style', 'ix:hidden'):
             self.hidden = tag
         if self.hidden:
             return
+        if re.fullmatch(r'h[1-6]', tag):
+            self.parts.append('\n')
+            self.heading = (tag, len(self.parts))
+        if tag == 'table':
+            self.table_level += 1
+            self.table_headings = []
         if tag == 'tr':
             self.row = ([], [])
+            self.cells = []
+            self.parts.append('\n')
+            self.row_start = len(self.parts)
+        if tag in ('td', 'th') and self.cells is not None:
+            self.cell = (tag, dict(attrs), len(self.parts))
         if tag == 'a' and self.row is not None:
             href = dict(attrs).get('href')
             if href:
@@ -90,9 +109,32 @@ class DocumentHTML(HTMLParser):
             self.hidden = None
         if self.hidden:
             return
+        if self.heading and tag == self.heading[0]:
+            start = self.heading[1]
+            self.structure[start] = (len(self.parts), {'heading': int(tag[1])})
+            self.heading = None
+            self.parts.append('\n')
+        if self.cell and tag == self.cell[0]:
+            _, attrs, start = self.cell
+            if any(attrs.get(key, '1') != '1' for key in ('rowspan', 'colspan')):
+                self.cells.append(None)
+            else:
+                self.cells.append(_normalize(''.join(self.parts[start:])))
+            self.cell = None
         if tag == 'tr' and self.row is not None:
             self.rows.append(self.row)
-            self.row = None
+            if self.table_level == 1 and self.cells and all(cell is not None for cell in self.cells):
+                if (len(self.cells) > 1 and all(re.search(r'\b(?:20[0-9]{2}|quarter|months|year|TTM|FY)\b', cell, re.I)
+                                                for cell in self.cells[1:]) and not any('%' in cell for cell in self.cells)):
+                    self.table_headings = self.cells
+                elif self.table_headings and len(self.cells) == len(self.table_headings):
+                    self.structure[self.row_start] = (len(self.parts), {
+                        'label': self.cells[0], 'columns': list(zip(self.table_headings[1:], self.cells[1:])),
+                    })
+            self.row = self.cells = self.cell = None
+        if tag == 'table':
+            self.table_level = max(0, self.table_level - 1)
+            self.table_headings = []
         if tag in ('td', 'th'):
             self.parts.append(' ')
         elif tag in ('tr', 'p', 'div', 'li', 'h1', 'h2', 'h3', 'h4'):
@@ -106,16 +148,67 @@ class DocumentHTML(HTMLParser):
 
     @property
     def passages(self):
-        return ''.join(self.parts).splitlines()
+        headings = {}
+        offset = 0
+        for start, (end, info) in sorted(self.structure.items()):
+            if start < offset:
+                continue
+            yield from ({'text': line, 'headings': list(headings.values())}
+                        for line in ''.join(self.parts[offset:start]).splitlines() if line.strip())
+            text = _normalize(''.join(self.parts[start:end]))
+            if 'heading' in info:
+                level = info['heading']
+                headings = {key: value for key, value in headings.items() if key < level}
+                headings[level] = text
+            elif text:
+                yield {'text': text, 'headings': list(headings.values()), **info}
+            offset = end
+        yield from ({'text': line, 'headings': list(headings.values())}
+                    for line in ''.join(self.parts[offset:]).splitlines() if line.strip())
 
     @property
     def text(self):
         return _normalize(''.join(self.parts))
 
 
+# Naprawa odwracalnych sekwencji UTF-8 zapisanych jako Windows-1252 w dawnym cache.
+MOJIBAKE = re.compile(r'(?:[\u00c2-\u00df][^\x00-\x7f]|â[^\x00-\x7f]{2}|ð[^\x00-\x7f]{3})')
+
+
+def _repair_mojibake(text):
+    def repair(match):
+        try:
+            return match[0].encode('cp1252').decode('utf-8')
+        except UnicodeError:
+            return match[0]
+    return MOJIBAKE.sub(repair, text)
+
+
+def _decode_document(payload, content_type):
+    for bom, encoding in ((codecs.BOM_UTF32_LE, 'utf-32'), (codecs.BOM_UTF32_BE, 'utf-32'),
+                          (codecs.BOM_UTF8, 'utf-8-sig'), (codecs.BOM_UTF16_LE, 'utf-16'),
+                          (codecs.BOM_UTF16_BE, 'utf-16')):
+        if payload.startswith(bom):
+            return payload.decode(encoding)
+    header = re.search(r'charset\s*=\s*["\']?([\w.-]+)', content_type, re.I)
+    meta = re.search(rb'<meta\b[^>]*?charset\s*=\s*["\']?([\w.-]+)', payload[:4096], re.I)
+    charset = header[1] if header else meta[1].decode('ascii') if meta else None
+    if charset:
+        if charset.lower() in ('iso-8859-1', 'latin1', 'latin-1', 'us-ascii') and 'html' in content_type.lower():
+            charset = 'cp1252'
+        try:
+            return payload.decode(charset)
+        except (UnicodeError, LookupError):
+            pass
+    try:
+        return payload.decode('utf-8')
+    except UnicodeError:
+        return payload.decode('cp1252', errors='replace')
+
+
 def _parse_html(body):
     parser = DocumentHTML()
-    parser.feed(body)
+    parser.feed(_repair_mojibake(body))
     parser.close()
     return parser
 
@@ -131,10 +224,11 @@ def _get(url, agent):
             payload = response.read(MAX_BODY + 1)
             if len(payload) > MAX_BODY:
                 return 413, None
-            mime = response.getheader('Content-Type', '').split(';')[0].strip().lower()
+            content_type = response.getheader('Content-Type', '')
+            mime = content_type.split(';')[0].strip().lower()
             if mime not in ('application/json', 'text/html', 'text/plain', 'application/xhtml+xml'):
                 return 415, None
-            return 200, payload.decode('utf-8-sig', errors='replace')
+            return 200, _decode_document(payload, content_type)
 
 
 class Collection:
@@ -296,6 +390,7 @@ def _document(collection, url, provider, published, period, form):
         return None
     return {'id': _digest(url), 'url': url, 'sha256': _digest(body), 'source': provider,
             'publication_date': published, 'period_end_hint': period, 'form': form,
+            'encoding_warning': '\ufffd' in parsed.text,
             'candidates': candidate_fragments(parsed.passages)}
 
 def _ir_links(config, cik):
@@ -399,7 +494,8 @@ def reprocess(listing, report, progress):
     for index, doc in enumerate(report['documents'], 1):
         progress(f"Przetwarzanie offline • dokument {index}/{len(report['documents'])}")
         parsed = _cached_document(doc)
-        documents.append({**doc, 'candidates': candidate_fragments(parsed.passages)})
+        documents.append({**doc, 'encoding_warning': '\ufffd' in parsed.text,
+                          'candidates': candidate_fragments(parsed.passages)})
     return {**report, 'documents': documents, **rank_documents(documents),
             'last_run': {'mode': 'offline_reprocess', 'attempts': 0}}
 

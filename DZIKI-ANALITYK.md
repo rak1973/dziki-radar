@@ -311,3 +311,34 @@ Testy syntetyczne uruchom poleceniem:
 ```powershell
 & $python -B -m unittest -v test_organic_source_ranking test_dziki_analityk_sources test_organic_growth test_dziki_analityk
 ```
+
+### Etap 3.2d — jakość selekcji i okresy
+
+Ponownie uruchom polecenie `--reprocess` z etapu 3.2c. Wynik będzie miał
+`ranking_version: 2`. Ponowne przetwarzanie wykonuje 0 prób HTTP i korzysta z istniejących
+dokumentów. Testy syntetyczne uruchom poleceniem z etapu 3.2c.
+
+- `content_type` rozróżnia wyniki, metodologię, uzgodnienia, prognozy i
+  informacje poboczne. `percentages` zawiera wartości powiązane z miarą
+  organiczną, a `context_percentages` pokazuje pozostałe wartości w cytacie
+  wraz z wartościami powiązanymi. Próg cenowy może wystąpić w kontekście.
+- `context` zachowuje nagłówki i sąsiadujące zdania. Przy prostych tabelach
+  powiązanie komórki z okresem wymaga jednoznacznego wyrównania kolumn.
+  `fiscal_quarter` zapisuje także okresy słowne, np. `2026-Q1`.
+  `period_source` wskazuje cytat, nagłówek lub wcześniejsze zdanie.
+  Jeśli źródło podaje kwartał słownie bez dokładnej daty końca,
+  `period_end` pozostaje puste.
+- Krótka lista rezerwuje miejsce dla wyników z ostatnich czterech
+  identyfikowalnych kwartałów i obu typów kandydatur TTM, gdy są dostępne.
+  Przypisy o podobnym brzmieniu są grupowane razem. Pole `sources`
+  zachowuje każdy wariant cytatu, jego kontekst i identyfikator dokumentu.
+- Pełny rok, kwartał, sześć i dziewięć miesięcy oraz okres 12 miesięcy
+  mają oddzielne oznaczenia. Propozycja obliczenia TTM z kwot nadal wymaga
+  sprawdzenia zakresu okresu, waluty i podstawy porównania.
+- Dekodowanie nowych dokumentów uwzględnia BOM, nagłówek HTTP i znacznik
+  HTML. Analiza offline naprawia odwracalne błędy kodowania Unicode.
+  Flaga `encoding_warning` sygnalizuje znaki już zastąpione w cache. Ich
+  oryginalnej treści nie da się odzyskać z takiego zapisu.
+
+Ranking pozostaje wskazówką do ręcznej weryfikacji. Zapisane wcześniej
+dowody i zasady punktacji `organic_growth_v1` pozostają bez zmian.
