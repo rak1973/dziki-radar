@@ -64,3 +64,37 @@ w sprzecznych duplikatach, są podawane bez ich wartości finansowych.
 Diagnostyka korzysta z tych samych odpowiedzi co katalog i nie dodaje
 zapytań. Raport zawiera dane dostawcy. Otwieraj go lokalnie i
 przekazuj wyłącznie zagregowane liczniki. Nie dodawaj go do Git.
+
+## Analiza rozbieżności bez połączenia z API
+
+W katalogu zawierającym pobrany kod uruchom w PowerShellu:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B .\paumotu_resolution.py
+```
+
+Analizator odczytuje poprzedni prywatny raport `paumotu_universe_diagnostics.json`
+i zapisuje `paumotu_universe_resolution.json` obok niego. Oba pliki znajdują
+się w `%LOCALAPPDATA%\DzikiRadar\dane`. Terminal pokazuje tylko polskie
+podsumowanie liczbowe. Analiza nie odczytuje DPAPI, nie wysyła żądań
+i nie zmienia katalogu ani pliku wejściowego. Limit osobnego pobrania FMP
+pozostaje na poziomie 30 prób HTTP.
+
+Analiza rozróżnia m.in. zwykłe i uprzywilejowane akcje, fundusze zamknięte,
+ETF-y, REIT-y, BDC, warranty, prawa, jednostki pakietowe, kwity depozytowe
+i papiery dłużne. Jawny opis giełdowy może rozstrzygnąć typ instrumentu,
+np. warrant lub fundusz zamknięty. Jawnie opisany REIT lub BDC pozostaje
+kandydatem do oceny katalogowej. Sama flaga FMP `isFund=true`, ogólne
+słowo „Trust” lub sama wzmianka o akcjach w opisie emitenta nie przesądzają
+rozbieżności. Takie zdarzenia pozostają widoczne jako wymagające weryfikacji.
+Rozstrzygnięcie ma charakter analityczny i nie wprowadza reguły wykluczenia
+do katalogu.
+
+Dla brakujących tickerów analityka rozróżnia możliwy wariant symbolu, ślad
+przy innej giełdzie i brak śladu w raporcie. Osobno analizuje tickery obecne,
+ale bez użytecznego dopasowania, np. z niejednoznacznym aliasem lub flagami.
+Raport wejściowy zawiera rozbieżności i nie stanowi kopii pełnej odpowiedzi
+FMP. Ślady pomagają ustalić kolejność ręcznej weryfikacji. Przyczyna
+nieobecności, przeniesienie notowania i brak pokrycia dostawcy wymagają
+odrębnego potwierdzenia. Żaden brak nie zostaje automatycznie rozstrzygnięty.
