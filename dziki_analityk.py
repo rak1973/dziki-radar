@@ -6,6 +6,7 @@ from math import isfinite
 
 from finance_calculations import growth_pct
 from generate_sector_rotation import _ArgumentParser
+from organic_growth import apply_organic_score
 from paumotu_integration import WORKING
 from paumotu_recovery import _read_optional
 from paumotu_universe import EXCHANGES, UniverseError, _private_path, _save_json, _symbol
@@ -122,6 +123,10 @@ def _numeric(value):
 
 
 def _organic_growth(component, evidence, as_of):
+    try:
+        apply_organic_score(component, evidence.get('organic_growth_v1'), as_of)
+    except ValueError as error:
+        raise AnalysisError(str(error)) from None
     disclosed = evidence.get('reported_organic_growth')
     if disclosed is not None:
         reference = _reference(disclosed, as_of)

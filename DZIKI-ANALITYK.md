@@ -93,7 +93,7 @@ jest skalowany do 100 punktów.
 
 - `score_finance.py` dostarcza dotychczasowe trzy wskaźniki kondycji finansowej
   po 4 pkt, w tym obliczanie CFO TTM. Ocena zachowuje status wstępny.
-  Dla pozostałych pięciu komponentów etap 3.1 nie dodaje progów punktowych.
+  Etap 3.2 dodaje wyłącznie punktację wzrostu organicznego.
 - `finance_calculations.py` udostępnia obliczenie zmiany przychodów dla
   Dzikiego Analityka i `update_data.py`. Lokalna analiza i jej testy działają
   bez pakietu `requests`.
@@ -102,3 +102,74 @@ jest skalowany do 100 punktów.
 - Katalog prywatny, normalizację symboli i zapis atomowy zapewniają mechanizmy
   PAUMOTU. Z `radar_local.py` używana jest blokada lokalnego zapisu. Moduł
   nie uruchamia lokalnej przeglądarki ani serwera.
+
+
+## Etap 3.2 — wzrost organiczny 1.0
+
+Do `components.organic_growth` w prywatnym pakiecie dowodów dodaj
+`organic_growth_v1`. Zawiera `quarters` z czterema pełnymi, kolejnymi
+kwartałami obrotowymi, od najstarszego do najnowszego. Każdy ma `start`,
+`end` oraz opcjonalne `observation`. Zostaw daty kwartału i ustaw
+`observation: null`, jeśli brakuje pomiaru. `ttm` to osobna obserwacja
+pokrywająca łącznie te cztery kwartały. Brak `ttm` pozostawia B bez oceny.
+
+Przykład jednej obserwacji kwartalnej do umieszczenia w `observation`:
+
+```json
+{
+  "method": "reported_organic",
+  "source": "Syntetyczny raport kwartalny, s. 4–5",
+  "data_date": "2026-11-15",
+  "current": {"start": "2026-07-01", "end": "2026-09-30"},
+  "previous": {"start": "2025-07-01", "end": "2025-09-30"},
+  "percent": 35,
+  "basis": {
+    "currency": "USD",
+    "definition": "Przychody przy stałym zakresie działalności i stałych kursach",
+    "adjustments": {
+      "acquisitions": {"treatment": "adjusted", "explanation": "Wyłączono wpływ przejęcia opisany na s. 4."},
+      "divestitures": {"treatment": "confirmed_no_effect", "explanation": "Raport potwierdza brak sprzedaży działalności."},
+      "currency": {"treatment": "adjusted", "explanation": "Przeliczenie po kursach okresu bazowego, s. 5."}
+    }
+  }
+}
+```
+
+`data_date` oznacza dzień udostępnienia dowodu. Oba okresy muszą mieć
+porównywalną długość i odpowiadać sobie r/r. Wspólna `basis` określa
+definicję, walutę oraz sposób uwzględnienia przejęć, sprzedaży działalności
+i kursów w obu okresach. Dla każdej kategorii wymagane jest udokumentowanie
+korekty albo potwierdzonego braku wpływu. Program sprawdza kontrakt danych.
+Ocena wiarygodności raportu i doboru porównywalnych okresów należy do osoby
+przygotowującej dowody. Brak potwierdzenia nie jest traktowany jako zerowy
+wpływ.
+
+Można użyć `method: "comparable_revenue"` i podać w `current` oraz
+`previous` pole `revenue` z porównywalnymi przychodami organicznymi w
+tej samej walucie i jednostce. Program wyliczy zmianę z tych wartości.
+Dla B obowiązują kwoty lub udokumentowana miara obejmująca pełny okres
+12 miesięcy. Syntetyczny pakiet w testach pokazuje oba warianty. Pole
+`reported_organic_growth` ze schematu etapu 3.1 pozostaje wpisem
+opisowym. Wzrost przychodów skonsolidowanych pozostaje oddzielną miarą.
+
+Wynik zawiera `methodology: "organic_growth_v1"` oraz oceny A (0–12),
+B (0–10), cztery wyniki C (po 0–1) i D (0–2). D wymaga dwóch
+kolejnych porównywalnych kwartałów r/r w tej samej walucie i według tej
+samej definicji. Brak danych pozostawia `points: null` w danym kryterium i
+zmniejsza ocenione maksimum. Wynik nie podlega skalowaniu. Przykład
+35% w ostatnim kwartale, 25% za 12 miesięcy, cztery dodatnie kwartały
+i 20% w poprzednim kwartale daje 9 + 6 + 4 + 2 = 21/28 pkt.
+
+### Test syntetyczny na Windows 10
+
+W folderze z aktualnym kodem otwórz PowerShell i uruchom:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_organic_growth test_dziki_analityk
+```
+
+Testy działają bez `requests` i bez prywatnych plików. Aby przeprowadzić
+lokalną analizę, użyj polecenia z wcześniejszej sekcji, dodając
+`--use-evidence`. Opcja `--save` zapisze szczegółowe oceny i dowody
+wyłącznie w lokalnym katalogu.
