@@ -173,3 +173,97 @@ Testy działają bez `requests` i bez prywatnych plików. Aby przeprowadzić
 lokalną analizę, użyj polecenia z wcześniejszej sekcji, dodając
 `--use-evidence`. Opcja `--save` zapisze szczegółowe oceny i dowody
 wyłącznie w lokalnym katalogu.
+
+## Etap 3.2b — pozyskiwanie i weryfikacja dokumentów
+
+### Windows 10
+
+W folderze z aktualnym kodem otwórz PowerShell. Poniższe polecenia pokazują
+przykład dla symbolu na NASDAQ. Podaj własną nazwę i adres kontaktowy
+wymagany przez SEC. Kontakt jest używany tylko w nagłówku zapytań do SEC.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_dziki_analityk_sources test_organic_growth test_dziki_analityk
+
+& $python -B .\dziki_analityk_sources.py SYMBOL --exchange NASDAQ
+$env:DZIKI_SEC_USER_AGENT = 'Twoja nazwa kontakt@example.org'
+& $python -B .\dziki_analityk_sources.py SYMBOL --exchange NASDAQ --fetch
+```
+
+Pierwsze polecenie skryptu pokazuje podgląd offline. Pobranie wymaga
+interaktywnego Windows, opcji `--fetch` i wpisania `TAK`. Budżet to
+maksymalnie 30 prób łącznie, z możliwością zmniejszenia opcją
+`--max-attempts`. Moduł nie ponawia zapytań automatycznie. Przy
+odmowie dostępu lub ograniczeniu szybkości wstrzymuje dalsze próby do
+danego dostawcy. Dokumenty i metadane zapisuje prywatnie w
+`%LOCALAPPDATA%\DzikiRadar\dane`. Ważne wpisy w pamięci podręcznej oszczędzają
+budżet kolejnego przebiegu. Klucz FMP jest używany z istniejącego zapisu DPAPI
+wyłącznie w trakcie zapytania do FMP.
+
+SEC musi potwierdzić symbol w mapie danej giełdy i tożsamość emitenta
+w Submissions. Moduł wybiera okresowe 10-Q, 10-K, 20-F i 40-F oraz
+komunikaty 8-K (2.02) i 6-K z dostępnymi załącznikami EX-99. Szuka
+dokumentów z około roku i raportowanych porównań z poprzednim rokiem.
+Kontekst FMP obejmuje do ośmiu kwartałów i dwóch okresów rocznych.
+Przychody FMP są kontekstem skonsolidowanym. Liczba odnalezionych okresów
+zależy od zgłoszeń emitenta, odpowiedzi dostawców i budżetu. Szczególnie
+emitenci zagraniczni mogą publikować rzadziej niż co kwartał.
+
+Opcjonalne `--with-ir` wczytuje prywatny plik `dziki_analityk_ir.json`
+w tym samym katalogu. Po sprawdzeniu oficjalnej witryny emitenta wpisz
+maksymalnie cztery kanoniczne adresy HTTPS stron komunikatów:
+
+```json
+{
+  "schema_version": 1,
+  "cik": 123,
+  "official_host": "ir.synthetic.example",
+  "official_site_confirmed": true,
+  "documents": [
+    {"url": "https://ir.synthetic.example/earnings.html",
+     "publication_date": "2026-11-15", "period_end": "2026-09-30"}
+  ]
+}
+```
+
+Ta wersja czyta tekst/HTML z SEC i z jawnie wskazanych stron IR. Z adresów
+używaj docelowych stron bez parametrów. Przekierowania, PDF, skany i strony
+wymagające JavaScriptu mogą wymagać osobnego dostępu ręcznego. Brak dowodu
+w obsługiwanym formacie pozostawia kryterium bez oceny.
+
+### Weryfikacja przed przekazaniem do silnika
+
+1. Otwórz prywatny raport `da-review-….json`. Jego nazwę pokazuje podgląd.
+   Raport ma `intervention_required: true`, status `requires_review`,
+   adresy dokumentów i fragmenty. Rozpoznanie nazwy miary, w tym
+   *constant currency*, daje kandydaturę do sprawdzenia.
+2. Przeczytaj pełne źródła i porównaj okres, walutę, zakres oraz uzgodnienia
+   przejęć, sprzedaży działalności i kursów. Jeżeli źródła są niespójne,
+   zostaw dany okres do wyjaśnienia. Do pliku
+   `dziki_analityk_organic_review.json` wpisz `schema_version: 1`,
+   `listing` i `cik` z raportu, `quarters` (cztery okna z `start` i
+   `end`) oraz listę `observations`. Każda obserwacja ma pola opisane dla
+   etapu 3.2 (`method`, `current`, `previous`, `basis`, ewentualnie
+   `percent`) oraz:
+   - `slot` z datą końca kwartału lub `ttm`;
+   - `document_id` z raportu;
+   - `excerpt` z dokładnym cytatem dokumentującym wartość i wskazującym okres.
+     `basis.definition` oraz każde `adjustments.*.explanation` też są
+     cytatami z tego samego dokumentu. Przy metodzie z przychodami porównaj
+     ręcznie kwoty i jednostki.
+3. Uruchom zatwierdzanie offline i wpisz `TAK` po sprawdzeniu całości:
+
+   ```powershell
+   & $python -B .\dziki_analityk_sources.py SYMBOL --exchange NASDAQ --approve
+   & $python -B .\dziki_analityk.py SYMBOL --exchange NASDAQ --use-evidence
+   ```
+
+Program potwierdza zgodność z lokalnie pobraną treścią, daty i format
+wymagany przez silnik. Kontekst semantyczny cytatu i wiarygodność definicji
+zatwierdza użytkownik. Sprzeczne obserwacje zgłoszone dla tego samego
+okresu blokują zapis. Zatwierdzony pakiet zachowuje adres, datę, okres,
+metodę, cytaty i skrót treści. Pobranie nie modyfikuje pakietu używanego do
+punktacji. Zatwierdzanie uzupełnia puste miejsca i chroni istniejące oceny;
+przed zmianą emitenta lub kalendarza zachowaj dotychczasowy pakiet w osobnej
+prywatnej kopii.
