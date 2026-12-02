@@ -98,3 +98,52 @@ Raport wejściowy zawiera rozbieżności i nie stanowi kopii pełnej odpowiedzi
 FMP. Ślady pomagają ustalić kolejność ręcznej weryfikacji. Przyczyna
 nieobecności, przeniesienie notowania i brak pokrycia dostawcy wymagają
 odrębnego potwierdzenia. Żaden brak nie zostaje automatycznie rozstrzygnięty.
+
+## Kontrolowana weryfikacja próbki w Starterze
+
+W katalogu z kodem otwórz PowerShell i najpierw sprawdź liczebność próby.
+Tryb planowania nie odczytuje DPAPI i nie wykonuje zapytań.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B .\paumotu_verify.py
+```
+
+Skrypt czyta istniejący prywatny plik `paumotu_universe_resolution.json`.
+Dla NASDAQ, NYSE i NYSE American wybiera po maksymalnie dwie brakujące
+akcje zwykłe i dwie akcje z konfliktem flagi funduszu, a do kontroli po
+jednej brakującej akcji uprzywilejowanej. W obrębie grupy wybór jest
+deterministyczny według tickera. Brak kandydatów danego typu jest widoczny
+w planie. Jeżeli w danej giełdzie nie ma kandydatów z wymienionych grup,
+skrypt wybiera dostępny nierozstrzygnięty przypadek rezerwowy.
+Wynik próby nie opisuje częstości przyczyn w całym katalogu.
+
+Jeśli akceptujesz pokazany plan, uruchom poniższe polecenie i po wyświetleniu
+pytania wpisz `TAK`. Działa tylko w interaktywnym terminalu Windows poza CI.
+
+```powershell
+& $python -B .\paumotu_verify.py --live
+```
+
+Używany jest dotychczasowy klucz DPAPI. Na instrument przypada maksymalnie
+jedna próba profilu i jedna próba rachunku kwartalnego. Limit wynosi
+**30 prób HTTP na przebieg, bez ponowień**. HTTP 401 lub 429 wstrzymuje
+dalsze próby. [Profil Stable](https://site.financialmodelingprep.com/developer/docs/stable/profile-symbol) · [Rachunek wyników Stable](https://site.financialmodelingprep.com/developer/docs/stable/income-statement)
+
+Polskie podsumowanie w terminalu podaje wyłącznie liczniki. Szczegóły
+zapisują się atomowo w prywatnym pliku
+`%LOCALAPPDATA%\DzikiRadar\dane\paumotu_universe_verification.json`.
+Lokalny plik łączy ticker i wcześniejszą przyczynę z kodem HTTP, wynikiem
+porównania symbolu i giełdy, flagami typu i informacją o dostępności
+kwartału z przychodem. Pomija treść odpowiedzi i wartości finansowe.
+
+- Profil aktywnego instrumentu z pasującym symbolem i giełdą może wskazać
+  różnicę między zakresem wcześniejszego screenera a dzisiejszym profilem.
+  Zmiany w czasie i sposób zapisu symbolu pozostają możliwymi czynnikami.
+- Zgodność lub różnica flagi funduszu mówi o polu FMP. Sama w sobie nie
+  dowodzi typu prawnego ani nie zmienia decyzji katalogowej.
+- HTTP 402 i 403 są sygnałami odmowy dostępu. Przyczynę konkretnego
+  ograniczenia trzeba potwierdzić z dostawcą. Pusta odpowiedź lub brak pola
+  przychodów oznaczają brak użytecznej odpowiedzi dla tej próby.
+- Próba nie aktualizuje zasad kompletności, nie zmienia katalogu
+  i nie wyklucza automatycznie żadnego instrumentu.
