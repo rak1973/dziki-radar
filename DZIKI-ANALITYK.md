@@ -267,3 +267,47 @@ metodę, cytaty i skrót treści. Pobranie nie modyfikuje pakietu używanego do
 punktacji. Zatwierdzanie uzupełnia puste miejsca i chroni istniejące oceny;
 przed zmianą emitenta lub kalendarza zachowaj dotychczasowy pakiet w osobnej
 prywatnej kopii.
+
+### Etap 3.2c — ponowna selekcja zapisanych dokumentów Mondelēz
+
+Pobierz aktualny kod, otwórz PowerShell w jego folderze i uruchom:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B .\dziki_analityk_sources.py MDLZ --exchange NASDAQ --reprocess
+```
+
+Polecenie odczytuje poprzedni raport MDLZ i treść zapisanych dokumentów
+w `%LOCALAPPDATA%\DzikiRadar\dane`. Sprawdza skróty ich treści, pokazuje
+postęp i atomowo zapisuje nowy ranking w tym samym raporcie roboczym.
+Licznik `attempts` nadal oznacza pierwotne pobranie. Pole
+`last_run.attempts` wynosi 0. Tryb działa bez internetu, klucza i
+konfiguracji SEC. Przy braku dokumentu lub niezgodnym skrócie zachowuje
+poprzedni raport i zgłasza problem.
+
+W podglądzie `shortlist` znajduje się do 20 najważniejszych fragmentów.
+`ranked_fragments` to pełna lista unikatowych cytatów. Każdy zachowuje wszystkie
+znalezione źródła z adresem, datą publikacji i identyfikatorem dokumentu.
+`documents[].candidates` pozwala przejrzeć cytaty w podziale na dokumenty.
+Tekst cytatów zachowuje treść źródła po ujednoliceniu białych znaków.
+
+Ranking preferuje wyniki całej spółki, wartości procentowe, porównania
+r/r, uzgodnienia i definicje. Oddzielnie oznacza przejęcia, sprzedaż
+działalności i FX oraz klasyfikuje fragmenty kwartalne, roczne,
+segmentowe i prognostyczne. Kategoria `unknown` oznacza brak podstaw do
+przypisania fragmentu. Data końca okresu wynika z cytatu, jeśli tekst wiąże
+ją z danym wynikiem. Data zasugerowana przez metadane dokumentu jest
+osobnym polem. Rozbieżne wartości dla tej samej jawnej miary, spółki i
+okresu mogą dostać flagę `possible_conflict` jako wskazówkę do sprawdzenia.
+
+`ttm_candidate` wskazuje cytaty z raportowaną miarą za pełny rok lub
+możliwymi porównywalnymi kwotami przychodów. Przypisanie ich do właściwego
+okna 12 miesięcy i wybór porównywalnych kwot nadal wymagają weryfikacji.
+Ranking nie oblicza średniej z kwartalnych procentów, nie przyznaje
+punktów i nie zmienia zatwierdzonych dowodów.
+
+Testy syntetyczne uruchom poleceniem:
+
+```powershell
+& $python -B -m unittest -v test_organic_source_ranking test_dziki_analityk_sources test_organic_growth test_dziki_analityk
+```

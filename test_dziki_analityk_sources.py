@@ -100,7 +100,7 @@ class SourceTests(unittest.TestCase):
         blocked.get.assert_called_once()
 
     def test_constant_currency_only_is_discovery_not_verified_evidence(self):
-        snippets = sources._candidate_fragments('Constant currency sales +12%.')
+        snippets = sources.candidate_fragments(['Constant currency sales +12%.'])
         self.assertTrue(snippets)
         self.assertNotIn('organic', {row['kind'] for row in snippets})
         self.assertTrue(all(row['status'] == 'requires_review' for row in snippets))

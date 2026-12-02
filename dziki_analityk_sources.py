@@ -16,6 +16,7 @@ from dziki_analityk import AnalysisError, EVIDENCE, IDENTITY, _date, _v1, analyz
 from fmp_client import FMPClient, FMPError, FMPHTTPError
 from generate_sector_rotation import _ArgumentParser
 from organic_growth import ADJUSTMENTS, VERSION
+from organic_source_ranking import TERMS, candidate_fragments, rank_documents
 from paumotu_integration import WORKING
 from paumotu_probe import _stored_key
 from paumotu_recovery import _read_optional
@@ -33,14 +34,7 @@ LIMIT = 30
 MAX_BODY = 12 * 1024 * 1024
 PERIODIC = {'10-Q', '10-K', '20-F', '40-F'}
 CURRENT = {'8-K', '6-K'}
-TERMS = {
-    'organic': r'\b(?:organic\s+(?:(?:net\s+)?revenue|sales|growth)|(?:revenue|sales)\s+growth\s+on\s+an\s+organic\s+basis)\b',
-    'comparable': r'\b(?:like.for.like|comparable\s+(?:net\s+)?(?:sales|revenue)|constant.currency)\b',
-    'acquisitions': r'\b(?:acquisitions?|acquired (?:business|companies)|mergers?)\b',
-    'divestitures': r'\b(?:divestitures?|disposals?|sale of (?:a |the )?business)\b',
-    'currency': r'\b(?:foreign exchange|exchange rates?|currency|fx)\b',
-}
-PATTERN = re.compile('|'.join(f'(?P<{key}>{pattern})' for key, pattern in TERMS.items()), re.I)
+
 
 
 def _identity(listing):
@@ -86,8 +80,10 @@ class DocumentHTML(HTMLParser):
             href = dict(attrs).get('href')
             if href:
                 self.row[1].append(href)
-        if tag in ('tr', 'td', 'th', 'p', 'div', 'br', 'li'):
+        if tag in ('td', 'th'):
             self.parts.append(' ')
+        elif tag in ('tr', 'p', 'div', 'br', 'li', 'h1', 'h2', 'h3', 'h4'):
+            self.parts.append('\n')
 
     def handle_endtag(self, tag):
         if tag == self.hidden:
@@ -97,14 +93,20 @@ class DocumentHTML(HTMLParser):
         if tag == 'tr' and self.row is not None:
             self.rows.append(self.row)
             self.row = None
-        if tag in ('tr', 'td', 'th', 'p', 'div', 'li'):
+        if tag in ('td', 'th'):
             self.parts.append(' ')
+        elif tag in ('tr', 'p', 'div', 'li', 'h1', 'h2', 'h3', 'h4'):
+            self.parts.append('\n')
 
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
             if self.row is not None:
                 self.row[0].append(data)
+
+    @property
+    def passages(self):
+        return ''.join(self.parts).splitlines()
 
     @property
     def text(self):
@@ -136,10 +138,11 @@ def _get(url, agent):
 
 
 class Collection:
-    def __init__(self, budget, agent, *, get=_get, now=None):
+    def __init__(self, budget, agent, *, get=_get, now=None, progress=None):
         self.budget = budget
         self.agent = agent
         self.get = get
+        self.progress = progress or (lambda message: None)
         self.now = now or datetime.now(timezone.utc)
         self.halted = set()
         self.statuses = []
@@ -170,6 +173,7 @@ class Collection:
         if provider == 'SEC':
             self.last_sec_attempt = time.monotonic()
         try:
+            self.progress(f'Pobieranie {provider} • próba {self.budget.attempts + 1}/{self.budget.limit}')
             status, body = self.budget.call(self.get, url, self.agent if provider == 'SEC' else 'DzikiRadar/1.0')
         except (OSError, ValueError, http.client.HTTPException):
             status, body = 'transport_error', None
@@ -195,6 +199,7 @@ class Collection:
             try:
                 if client is None:
                     client = client_factory()
+                self.progress(f'Pobieranie FMP • próba {self.budget.attempts + 1}/{self.budget.limit}')
                 payload = self.budget.call(lambda: client.income_statement(listing['ticker'], period=period, limit=limit))
                 if any(row.get('cik') is not None and _cik(row['cik']) != cik for row in payload):
                     self.statuses.append({'provider': 'FMP', 'status': 'issuer_mismatch'})
@@ -286,27 +291,12 @@ def _document(collection, url, provider, published, period, form):
     body = collection.fetch(url, days=90, provider=provider)
     if body is None:
         return None
-    text = _parse_html(body).text
-    if not text:
+    parsed = _parse_html(body)
+    if not parsed.text:
         return None
     return {'id': _digest(url), 'url': url, 'sha256': _digest(body), 'source': provider,
             'publication_date': published, 'period_end_hint': period, 'form': form,
-            'candidates': _candidate_fragments(text)}
-
-
-def _candidate_fragments(text):
-    result = []
-    seen = set()
-    for match in PATTERN.finditer(text):
-        snippet = text[max(0, match.start() - 150):match.end() + 210].strip()
-        key = match.lastgroup, snippet
-        if key not in seen:
-            result.append({'kind': match.lastgroup, 'excerpt': snippet, 'status': 'requires_review'})
-            seen.add(key)
-        if len(result) == 100:
-            break
-    return result
-
+            'candidates': candidate_fragments(parsed.passages)}
 
 def _ir_links(config, cik):
     if config is None:
@@ -351,6 +341,7 @@ def collect(listing, collection, ir_config, client_factory):
         doc = _document(collection, url, provider, published, period, form)
         if doc is not None:
             documents.append(doc)
+            collection.progress(f'Przetworzono dokument {len(documents)} • {provider}')
 
     for url, published, period in ir:
         if _date(published) <= collection.now.date():
@@ -382,7 +373,7 @@ def collect(listing, collection, ir_config, client_factory):
     return {'schema_version': 1, 'listing': _identity(listing), 'cik': cik,
             'documents': documents, 'financial_context': financials,
             'attempts': collection.budget.attempts, 'provider_statuses': collection.statuses,
-            'intervention_required': True, 'status': 'requires_review'}
+            'intervention_required': True, 'status': 'requires_review', **rank_documents(documents)}
 
 
 def _report_path(listing):
@@ -390,17 +381,34 @@ def _report_path(listing):
     return _private_path(f'da-review-{_digest(identity)[:20]}.json')
 
 
-def _verified_observation(candidate, documents, as_of):
-    doc = documents.get(candidate.get('document_id'))
-    if doc is None or _date(doc['publication_date']) > as_of:
-        raise AnalysisError('Dowód nie ma dostępnego dokumentu w podglądzie.')
+def _cached_document(doc):
     _url(doc['url'])
     if _digest(doc['url']) != doc['id']:
         raise AnalysisError('Identyfikator dokumentu nie odpowiada jego adresowi.')
     body = _read_optional(_private_path(f"da-source-{doc['id']}.json"))
     if not isinstance(body, dict) or _digest(body['payload']) != doc['sha256']:
         raise AnalysisError('Treść dokumentu zmieniła się od pobrania. Powtórz podgląd.')
-    text = _parse_html(body['payload']).text
+    return _parse_html(body['payload'])
+
+
+def reprocess(listing, report, progress):
+    if (not _v1(report) or report.get('listing') != _identity(listing)
+            or not isinstance(report.get('documents'), list) or not report['documents']):
+        raise AnalysisError('Brak zapisanego raportu z dokumentami dla tego notowania.')
+    documents = []
+    for index, doc in enumerate(report['documents'], 1):
+        progress(f"Przetwarzanie offline • dokument {index}/{len(report['documents'])}")
+        parsed = _cached_document(doc)
+        documents.append({**doc, 'candidates': candidate_fragments(parsed.passages)})
+    return {**report, 'documents': documents, **rank_documents(documents),
+            'last_run': {'mode': 'offline_reprocess', 'attempts': 0}}
+
+
+def _verified_observation(candidate, documents, as_of):
+    doc = documents.get(candidate.get('document_id'))
+    if doc is None or _date(doc['publication_date']) > as_of:
+        raise AnalysisError('Dowód nie ma dostępnego dokumentu w podglądzie.')
+    text = _cached_document(doc).text
 
     def fragment(value):
         if not isinstance(value, str) or not _normalize(value) or _normalize(value) not in text:
@@ -529,6 +537,10 @@ def _stored_client():
     return StoredClient()
 
 
+def _progress(message):
+    print(message, flush=True)
+
+
 def main(argv=None):
     parser = _ArgumentParser(description=__doc__)
     parser.add_argument('symbol')
@@ -538,6 +550,7 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--fetch', action='store_true')
     modes.add_argument('--approve', action='store_true')
+    modes.add_argument('--reprocess', action='store_true', help='Przelicz ranking z lokalnego cache bez sieci.')
     parser.add_argument('--with-ir', action='store_true')
     parser.add_argument('--max-attempts', type=int, default=LIMIT)
     args = parser.parse_args(argv)
@@ -551,7 +564,7 @@ def main(argv=None):
                       if key in ('share_class', 'share_series') and value is not None}
         listing = select_listing(_read_optional(_private_path(WORKING)), args.symbol, args.exchange, **qualifiers)
         path = _report_path(listing)
-        with _update_lock(_private_path('dziki_analityk.lock')) if args.fetch or args.approve else nullcontext():
+        with _update_lock(_private_path('dziki_analityk.lock')) if args.fetch or args.approve or args.reprocess else nullcontext():
             if args.fetch:
                 if input('Aby pobrać dokumenty tej spółki, wpisz TAK: ').strip().upper() != 'TAK':
                     return 1
@@ -561,11 +574,16 @@ def main(argv=None):
                 config = _read_optional(_private_path(IR_CONFIG)) if args.with_ir else None
                 if args.with_ir and config is None:
                     raise AnalysisError('Brak lokalnej konfiguracji oficjalnych relacji inwestorskich.')
-                report = collect(listing, Collection(Budget(args.max_attempts), agent), config, _stored_client)
+                report = collect(listing, Collection(Budget(args.max_attempts), agent, progress=_progress),
+                                 config, _stored_client)
                 _save_json(path, report)
                 print(f"Próby HTTP: {report['attempts']}/{args.max_attempts}.")
             else:
                 report = _read_optional(path)
+            if args.reprocess:
+                report = reprocess(listing, report, _progress)
+                _save_json(path, report)
+                print('Ponowna analiza offline • 0 prób HTTP.')
             if args.approve:
                 today = date.today()
                 assessment = build_verified(listing, report, _read_optional(_private_path(REVIEW)), today)
@@ -580,6 +598,10 @@ def main(argv=None):
             fragments = sum(len(doc['candidates']) for doc in report['documents']) if report else 0
             print(f'Dokumenty: {count}. Fragmenty do sprawdzenia: {fragments}. Wymagana interwencja.')
             if report:
+                if 'shortlist' in report:
+                    conflicts = sum(row.get('possible_conflict', False) for row in report['ranked_fragments'])
+                    print(f"Krótka lista: {len(report['shortlist'])}. Unikatowe fragmenty: "
+                          f"{len(report['ranked_fragments'])}. Możliwe sprzeczności: {conflicts}.")
                 print(f'Prywatny podgląd: {path.name}.')
             return 0
     except (AnalysisError, LocalError, UniverseError) as error:
