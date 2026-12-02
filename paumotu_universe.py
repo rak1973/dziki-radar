@@ -26,6 +26,7 @@ EXCHANGE_CODES = {'N': 'NYSE', 'A': 'AMEX'}
 LIMIT = 10_000
 FIRST_RUN_LIMIT = 30
 OUTPUT = 'paumotu_universe.json'
+DIAGNOSTICS = 'paumotu_universe_diagnostics.json'
 ET = ZoneInfo('America/New_York')
 CAP_BOUNDS_USD = (0, 50_000_000, 300_000_000, 2_000_000_000, 10_000_000_000)
 _UNKNOWN = 'unknown'
@@ -235,40 +236,109 @@ def _company(row, item):
     }
 
 
-def _reconcile(exchange, reference, payload):
+def _reference_detail(item):
+    return {
+        'ticker': item.symbol, 'name': item.name, 'exchange': item.exchange,
+        'normalized_aliases': sorted(item.aliases), 'share_type': item.share_type,
+        'share_class': _classification(item.name, _CLASS),
+        'share_series': _classification(item.name, _SERIES),
+    }
+
+
+def _fmp_detail(row):
+    # Wyłącznie pola potrzebne przy uzgadnianiu, bez pełnych odpowiedzi
+    # i bez danych finansowych, również gdy wiersz ma błędny format.
+    row = row if isinstance(row, dict) else {}
+    name = _optional_text(row.get('securityName'))
+    result = {
+        'ticker': _optional_text(row.get('symbol')),
+        'normalized_ticker': _symbol(row.get('symbol')) or None,
+        'company_name': _optional_text(row.get('companyName')),
+        'security_name': name,
+        'share_class': _classification(name, _CLASS) if name else None,
+        'share_series': _classification(name, _SERIES) if name else None,
+        'exchange': _optional_text(row.get('exchange')),
+        'exchange_short_name': _optional_text(row.get('exchangeShortName')),
+    }
+    for source, target in (('isEtf', 'is_etf'), ('isFund', 'is_fund'), ('isActivelyTrading', 'is_active')):
+        flag = row.get(source)
+        result[target] = flag if isinstance(flag, bool) else None
+    return result
+
+
+def _compact(ticker):
+    # Wskazówka diagnostyczna. Zbieżność bez separatora klasy nie identyfikuje akcji.
+    return re.sub(r'[^A-Z0-9]', '', ticker)
+
+
+def _reconcile(exchange, reference, payload, details=None):
     """Nie uznawaj liczby rekordów ani odpowiedzi HTTP 200 za dowód pokrycia."""
     index = {}
+    observations = {}
+    compact_reference = {}
     for key, listing in reference.items():
         for alias in listing.aliases:
             index.setdefault(alias, set()).add(key)
+            compact_reference.setdefault(_compact(alias), set()).add(key)
+
+    def note(reason, *, identifiers=(), rows=(), **extra):
+        if details is not None:
+            details.append({
+                'exchange': exchange, 'reason': reason,
+                'nasdaq_trader': [_reference_detail(reference[key]) for key in sorted(identifiers)],
+                'fmp': list(rows), **extra,
+            })
+
     counts = Counter({
         'matched': 0, 'excluded': 0, 'missing': 0, 'unknown_type': 0,
         'duplicates': 0, 'conflicts': 0, 'unmatched': 0, 'invalid': 0,
     })
     companies = {}
     accounted = set()
+    first_rows = {}
+    accepted_by_alias = 0
+    accepted_by_normalization = 0
+    unmatched_by_compact = {}
     for row in payload:
         key = _symbol(row.get('symbol')) if isinstance(row, dict) else ''
+        detail = _fmp_detail(row)
         if not key:
             counts['invalid'] += 1
+            note('invalid_fmp_ticker_or_row', rows=[detail])
             continue
+        matches = index.get(key, set())
+        if details is not None:
+            for identifier in matches:
+                observations.setdefault(identifier, []).append(detail)
         market_code = row.get('exchangeShortName') or row.get('exchange')
         if not isinstance(market_code, str) or market_code.strip().upper() not in EXCHANGES[exchange]:
             counts['invalid'] += 1
+            note('fmp_exchange_mismatch', identifiers=matches, rows=[detail], normalized_ticker=key)
             continue
-        matches = index.get(key, set())
         if len(matches) > 1:
             counts['conflicts'] += 1
+            note('ambiguous_normalized_alias', identifiers=matches, rows=[detail], normalized_ticker=key)
             continue
         excluded = row.get('isEtf') is True or row.get('isFund') is True
         if not matches:
             counts['excluded' if excluded else 'unmatched'] += 1
+            if not excluded:
+                hint = _compact(key)
+                unmatched_by_compact.setdefault(hint, []).append(detail)
+                note('fmp_ticker_without_reference', rows=[detail], normalized_ticker=key,
+                     ticker_hints=[_reference_detail(reference[item])
+                                   for item in sorted(compact_reference.get(hint, ()))])
             continue
         [identifier] = matches
         item = reference[identifier]
         if excluded or item.share_type == 'excluded':
             if identifier in companies:
                 counts['conflicts'] += 1
+                note('inconsistent_fmp_exclusion', identifiers=matches, rows=[first_rows[identifier], detail])
+            if excluded != (item.share_type == 'excluded'):
+                note('source_classification_difference', identifiers=matches, rows=[detail],
+                     excluded_by='fmp_flags' if excluded else 'nasdaq_trader_type')
+            first_rows.setdefault(identifier, detail)
             accounted.add(identifier)
             counts['excluded'] += 1
             continue
@@ -277,26 +347,47 @@ def _reconcile(exchange, reference, payload):
         if (row.get('isEtf') is not False or row.get('isFund') is not False
                 or row.get('isActivelyTrading') is not True):
             counts['invalid'] += 1
+            note('fmp_inactive_or_unverified_flags', identifiers=matches, rows=[detail])
             continue
         company = _company(row, item)
         if identifier in accounted:
             previous = companies.get(identifier)
             same = previous is not None and (previous | {'ticker': company['ticker']}) == company
             counts['duplicates' if same else 'conflicts'] += 1
+            changed = [field for field in company if field != 'ticker' and previous[field] != company[field]] if previous else []
+            note('duplicate_fmp_listing' if same else 'inconsistent_fmp_listing',
+                 identifiers=matches, rows=[first_rows[identifier], detail], differing_fields=changed)
             continue
         companies[identifier] = company
+        first_rows[identifier] = detail
         accounted.add(identifier)
+        accepted_by_alias += key != identifier
+        accepted_by_normalization += key == identifier and company['ticker'] != item.symbol.upper()
 
     for identifier, item in reference.items():
         if identifier in accounted or item.share_type == 'excluded':
             continue
         counts['unknown_type' if item.share_type == 'unknown' else 'missing'] += 1
+        found = observations.get(identifier, ())
+        hints = [row for compact in sorted({_compact(alias) for alias in item.aliases})
+                 for row in unmatched_by_compact.get(compact, ())]
+        if item.share_type == 'unknown':
+            reason = 'unclassified_reference_instrument'
+        else:
+            reason = 'reference_ticker_without_usable_fmp' if found else 'reference_ticker_absent_from_fmp'
+        note(reason, identifiers=[identifier], rows=found, ticker_hints=hints)
     counts['matched'] = len(companies)
     blocked = ('missing', 'unknown_type', 'conflicts', 'unmatched', 'invalid')
     complete = bool(companies) and len(payload) < LIMIT and not any(counts[key] for key in blocked)
+    if len(payload) >= LIMIT:
+        note('record_limit_reached', returned=len(payload), record_limit=LIMIT)
+    if not companies:
+        note('no_reconciled_listings')
     return companies.values(), {
         'status': 'complete' if complete else 'incomplete', 'returned': len(payload),
-        'record_limit': LIMIT, 'limit_reached': len(payload) >= LIMIT, **counts,
+        'record_limit': LIMIT, 'limit_reached': len(payload) >= LIMIT,
+        'matched_by_alias': accepted_by_alias, 'matched_by_normalization': accepted_by_normalization,
+        **counts,
     }
 
 
@@ -322,7 +413,7 @@ def _statistics(companies):
     }
 
 
-def _collect(budget, now, request, read_directory, reference_dir=None):
+def _collect(budget, now, request, read_directory, reference_dir=None, *, details=None):
     references, timestamps = _catalog_reference(budget, now, read_directory, reference_dir)
     companies = []
     exchanges = {}
@@ -341,7 +432,7 @@ def _collect(budget, now, request, read_directory, reference_dir=None):
         elif not isinstance(payload, list):
             exchanges[exchange] = {'status': 'invalid_response'}
         else:
-            rows, summary = _reconcile(exchange, reference, payload)
+            rows, summary = _reconcile(exchange, reference, payload, details)
             companies.extend(rows)
             exchanges[exchange] = summary
     companies.sort(key=lambda row: (row['exchange'], row['ticker']))
@@ -359,10 +450,10 @@ def _collect(budget, now, request, read_directory, reference_dir=None):
     return report, snapshot
 
 
-def _private_path():
+def _private_path(filename=OUTPUT):
     directory = Path(os.environ['LOCALAPPDATA']) / 'DzikiRadar' / 'dane'
     resolved = directory.resolve(strict=True)
-    file = resolved / OUTPUT
+    file = resolved / filename
     if (resolved != directory.absolute() or not resolved.is_dir() or file.is_symlink()
             or any(_has_git_metadata(parent) for parent in (resolved, *resolved.parents))):
         raise UniverseError('Katalog danych musi być lokalny, poza repozytorium i bez dowiązań.')
@@ -372,11 +463,16 @@ def _private_path():
 def _save(path, snapshot):
     if not snapshot['coverage_complete']:
         return False
+    _save_json(path, snapshot)
+    return True
+
+
+def _save_json(path, value):
     temp = None
     try:
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
             temp = Path(handle.name)
-            json.dump(snapshot, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
             handle.write('\n')
             handle.flush()
             os.fsync(handle.fileno())
@@ -384,7 +480,15 @@ def _save(path, snapshot):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-    return True
+
+
+def _save_diagnostics(path, snapshot, report, budget, details):
+    _save_json(path, {
+        'schema_version': 1, 'generated_at': snapshot['generated_at'],
+        'reference_creation_et': snapshot['reference_creation_et'],
+        'attempts': budget.attempts, 'attempt_limit': budget.limit,
+        **report, 'discrepancies': details,
+    })
 
 
 def main(argv=None):
@@ -405,26 +509,32 @@ def main(argv=None):
     budget = Budget(args.max_attempts)
     report = {}
     written = False
+    diagnostics_written = False
     try:
         path = _private_path()
+        diagnostics_path = _private_path(DIAGNOSTICS)
         with _update_lock(path.parent / 'paumotu_universe.lock'):
             try:
                 os.environ['FMP_API_KEY'] = _stored_key()
             except (OSError, ValueError, RuntimeError, KeyError):
                 raise UniverseError('Nie można odczytać istniejącego klucza DPAPI dla tego konta.') from None
+            details = []
             try:
                 report, snapshot = _collect(
-                    budget, datetime.now(timezone.utc), _request, _download_directory, args.reference_dir
+                    budget, datetime.now(timezone.utc), _request, _download_directory, args.reference_dir,
+                    details=details,
                 )
             finally:
                 os.environ.pop('FMP_API_KEY', None)
+            _save_diagnostics(diagnostics_path, snapshot, report, budget, details)
+            diagnostics_written = True
             written = _save(path, snapshot)
     except UniverseError as error:
         report['error'] = str(error)
     except (OSError, UnicodeError, ValueError, RuntimeError, KeyError):
         report['error'] = 'Nie można zakończyć aktualizacji. Dotychczasowy plik został zachowany.'
     print(json.dumps({**report, 'attempts': budget.attempts, 'attempt_limit': budget.limit,
-                      'catalogue_written': written}, ensure_ascii=False, allow_nan=False))
+                      'catalogue_written': written, 'diagnostics_written': diagnostics_written}, ensure_ascii=False, allow_nan=False))
     return 0 if written else 1
 
 

@@ -185,6 +185,81 @@ class UniverseTests(unittest.TestCase):
             self.assertTrue(universe._save(path, snapshot))
             self.assertTrue(json.loads(path.read_text(encoding='utf-8'))['coverage_complete'])
 
+    def test_diagnostics_connect_unmatched_ticker_to_class_without_merging(self):
+        self.payload['NYSE'][0] = fmp_row('DUALA', 'NYSE', 12345, apikey='sentinel-secret')
+        details = []
+        _, report, _ = self.collect(details=details)
+        self.assertFalse(report['coverage_complete'])
+        missing = next(event for event in details if event['reason'] == 'reference_ticker_absent_from_fmp')
+        self.assertEqual(missing['nasdaq_trader'][0]['ticker'], 'DUAL.A')
+        self.assertEqual(missing['nasdaq_trader'][0]['share_class'], 'A')
+        self.assertEqual(missing['fmp'], [])
+        self.assertEqual(missing['ticker_hints'][0]['ticker'], 'DUALA')
+        extra = next(event for event in details if event['reason'] == 'fmp_ticker_without_reference')
+        self.assertEqual(extra['fmp'][0]['company_name'], 'Synthetic Company Inc.')
+        self.assertEqual(extra['ticker_hints'][0]['ticker'], 'DUAL.A')
+        rendered = json.dumps(details)
+        self.assertNotIn('sentinel-secret', rendered)
+        self.assertNotIn('12345', rendered)
+
+    def test_diagnostics_show_flags_conflicts_and_observed_unclassified_type(self):
+        directories = DIRECTORIES | {
+            'otherlisted.txt': DIRECTORIES['otherlisted.txt'].replace(
+                'Synthetic Energy, Inc. Common Stock', 'Uncertain Asset 2026')
+        }
+        self.source.side_effect = directories.__getitem__
+        self.payload['NYSE'].append(self.payload['NYSE'][0] | {'sector': 'New'})
+        self.payload['NYSE'][1]['isActivelyTrading'] = False
+        details = []
+        _, report, _ = self.collect(details=details)
+        self.assertFalse(report['coverage_complete'])
+        self.assertEqual(report['exchanges']['NYSE']['matched_by_normalization'], 1)
+        self.assertEqual(report['exchanges']['NYSE']['matched_by_alias'], 1)
+        by_kind = {item['reason']: item for item in details}
+        disagreement = by_kind['source_classification_difference']
+        self.assertEqual(disagreement['excluded_by'], 'fmp_flags')
+        self.assertTrue(disagreement['fmp'][0]['is_fund'])
+        conflict = by_kind['inconsistent_fmp_listing']
+        self.assertEqual(conflict['differing_fields'], ['sector'])
+        self.assertEqual(len(conflict['fmp']), 2)
+        missing = by_kind['reference_ticker_without_usable_fmp']
+        self.assertEqual(missing['nasdaq_trader'][0]['ticker'], 'DUAL.B')
+        self.assertFalse(missing['fmp'][0]['is_active'])
+        unknown = by_kind['unclassified_reference_instrument']
+        self.assertEqual(unknown['nasdaq_trader'][0]['name'], 'Uncertain Asset 2026')
+        self.assertEqual(unknown['fmp'][0]['ticker'], 'AME')
+
+    def test_diagnostics_describe_ambiguous_official_aliases(self):
+        directories = DIRECTORIES | {
+            'otherlisted.txt': DIRECTORIES['otherlisted.txt'].replace('N|DUAL.B|', 'N|DUAL.A|')
+        }
+        self.source.side_effect = directories.__getitem__
+        details = []
+        _, report, _ = self.collect(details=details)
+        self.assertFalse(report['coverage_complete'])
+        self.assertEqual(report['exchanges']['NYSE']['conflicts'], 1)
+        collision = next(item for item in details if item['reason'] == 'ambiguous_normalized_alias')
+        self.assertEqual([entry['ticker'] for entry in collision['nasdaq_trader']], ['DUAL.A', 'DUAL.B'])
+        self.assertEqual(collision['normalized_ticker'], 'DUAL.A')
+
+    def test_diagnostics_saved_locally_even_when_catalogue_is_unchanged(self):
+        self.payload['NYSE'].pop()
+        details = []
+        budget, report, snapshot = self.collect(details=details)
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / universe.OUTPUT
+            path.write_bytes(b'old catalogue')
+            diagnostics = directory / universe.DIAGNOSTICS
+            universe._save_diagnostics(diagnostics, snapshot, report, budget, details)
+            self.assertFalse(universe._save(path, snapshot))
+            self.assertEqual(path.read_bytes(), b'old catalogue')
+            result = json.loads(diagnostics.read_text(encoding='utf-8'))
+            self.assertEqual(result['attempts'], 5)
+            self.assertFalse(result['coverage_complete'])
+            self.assertTrue(result['discrepancies'])
+            self.assertNotIn('companies', result)
+
     def test_cli_no_live_never_reads_dpapi_or_network_and_errors_redact_arguments(self):
         output = io.StringIO()
         with patch('paumotu_universe._stored_key') as key, patch('paumotu_universe._request') as request:

@@ -27,3 +27,40 @@ Jeśli automatyczne pobranie katalogów giełdowych jest niedostępne, pobierz a
 - `metadata_complete` opisuje odrębnie dane opisowe. Brak pola, m.in. kapitalizacji, sektora, branży lub kraju, jest zapisywany jako `null` i liczony w raporcie. Pole `country` pochodzi z FMP i pozostaje niewypełnione bez wartości źródłowej.
 - Jednostką katalogu jest notowanie: ten sam emitent może mieć kilka klas akcji. Moduł zestawia oficjalne warianty tickerów, przechowuje odczytaną klasę lub serię i odrzuca sprzeczne duplikaty. Wyklucza ETF-y, fundusze, notowania testowe oraz rozpoznane warranty, prawa, jednostki pakietowe, papiery dłużne i kwity depozytowe. Akcje uprzywilejowane pozostają odrębnymi notowaniami. Typ jest rozpoznawany na podstawie nazwy instrumentu i flag źródłowych. Przypadek bez dostatecznych informacji pozostaje nieuzgodniony.
 - Nie ma filtra według kapitalizacji, branży ani kraju. Przedziały kapitalizacji w USD służą wyłącznie do statystyk: `[0, 50 mln)`, `[50 mln, 300 mln)`, `[300 mln, 2 mld)`, `[2 mld, 10 mld)` i `[10 mld, ∞)`. Dolna granica należy do przedziału. Braki są liczone osobno. Statystyki według giełd, sektorów i branż liczą notowania, bez scalania klas jednego emitenta.
+
+## Szczegółowa diagnostyka rozbieżności
+
+Po porównaniu źródeł powstaje osobny prywatny plik
+`%LOCALAPPDATA%\DzikiRadar\dane\paumotu_universe_diagnostics.json`.
+Powstaje także wtedy, gdy `coverage_complete` i `catalogue_written` mają wartość
+`false`. Status `diagnostics_written` potwierdza zapis z bieżącego uruchomienia.
+Jeżeli nie uda się odczytać DPAPI lub zweryfikować katalogów Nasdaq Trader,
+raport z poprzedniego przebiegu może pozostać na dysku.
+
+W tablicy `discrepancies` każdy wpis podaje giełdę i przyczynę, a obok
+dostępne dane identyfikacyjne z Nasdaq Trader i FMP. Nasdaq Trader dostarcza
+nazwę instrumentu, rozpoznany typ, klasę, serię i znormalizowane warianty
+tickera. FMP dostarcza ticker, nazwę emitenta, nazwę instrumentu, gdy jest
+dostępna, oraz flagi ETF, funduszu i aktywności. Nazwy pól, które się różnią
+w sprzecznych duplikatach, są podawane bez ich wartości finansowych.
+
+- `reference_ticker_absent_from_fmp` oznacza brak wiersza o pasującym tickerze.
+  `reference_ticker_without_usable_fmp` oznacza, że wiersz zaobserwowano,
+  ale np. miał inną giełdę, nieprawidłowe flagi lub niejednoznaczny alias.
+- `fmp_ticker_without_reference` wskazuje wiersz FMP bez odpowiednika.
+  `ticker_hints` pokazuje możliwe warianty różniące się separatorami.
+  Wskazówki nie zatwierdzają dopasowania, np. `ABC.A` i `ABCA`
+  mogą oznaczać różne instrumenty.
+- `unclassified_reference_instrument` pozostaje do ręcznej weryfikacji.
+  `source_classification_difference` wskazuje rozbieżność flag FMP z typem
+  wyprowadzonym z katalogu. Brak flagi ETF lub funduszu nie potwierdza,
+  że FMP uznaje instrument za akcję.
+- `ambiguous_normalized_alias` i `inconsistent_fmp_listing` rozbijają licznik
+  konfliktów na niejednoznaczny alias i sprzeczne rekordy FMP. Identyczny
+  duplikat jest raportowany osobno. `matched_by_alias` i
+  `matched_by_normalization` pokazują, ile rekordów dopasowano przez
+  oficjalny wariant tickera lub normalizację zapisu.
+
+Diagnostyka korzysta z tych samych odpowiedzi co katalog i nie dodaje
+zapytań. Raport zawiera dane dostawcy. Otwieraj go lokalnie i
+przekazuj wyłącznie zagregowane liczniki. Nie dodawaj go do Git.
