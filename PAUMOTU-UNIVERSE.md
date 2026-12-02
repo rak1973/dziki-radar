@@ -147,3 +147,59 @@ kwartału z przychodem. Pomija treść odpowiedzi i wartości finansowe.
   przychodów oznaczają brak użytecznej odpowiedzi dla tej próby.
 - Próba nie aktualizuje zasad kompletności, nie zmienia katalogu
   i nie wyklucza automatycznie żadnego instrumentu.
+
+## Odzyskiwanie brakujących akcji zwykłych
+
+Otwórz PowerShell w katalogu z pobranym kodem. Pierwsze uruchomienie jest
+offline. Wykorzysta istniejącą analizę rozbieżności oraz zgodne zapisane
+wyniki etapu 2.3, jeśli są dostępne.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B .\paumotu_recovery.py
+```
+
+Skrypt wybiera wyłącznie akcje zwykłe z przyczyną
+`reference_ticker_absent_from_fmp`. Zachowuje klasy i rozróżnia giełdy.
+Wynik etapu 2.3 jest używany, gdy pochodzi z ostatnich 7 dni, ma tę samą
+datę raportu źródłowego i jednoznacznie pasuje do giełdy, symbolu i rodzaju
+rozbieżności. Jeśli zapisano tylko jeden z dwóch sprawdzonych endpointów,
+do pobrania pozostaje drugi. Zmiana daty lub listy kandydatów oznacza nowy
+zestaw postępu.
+
+Aby pobrać kolejną partię, użyj poniższego polecenia i wpisz `TAK`
+w interaktywnym terminalu Windows:
+
+```powershell
+& $python -B .\paumotu_recovery.py --live --max-attempts 30
+```
+
+Limit wynosi 1–30 prób HTTP na uruchomienie. Program nie ponawia zapytań
+w tej samej partii. Zatrzymuje się po HTTP 401 lub 429. Zapamiętuje każdy
+zapisany wynik endpointu, a kolejne uruchomienie wznawia pracę od
+oczekujących sprawdzeń. Przerwanie zanim odpowiedź zostanie zapisana może
+spowodować ponowne wykonanie tej jednej niezapisanej próby. Program
+korzysta z istniejącego zapisu DPAPI tylko po zgodzie na pobranie.
+Dla wszystkich uruchomień raport terminalowy pokazuje zagregowane liczniki.
+
+W `%LOCALAPPDATA%\DzikiRadar\dane` powstają dwa prywatne pliki:
+
+- `paumotu_recovery_progress.json` zawiera postęp, daty i statusy profilu
+  oraz rachunku kwartalnego dla każdego instrumentu. Aktualizuje się
+  atomowo po każdym sprawdzeniu.
+- `paumotu_recovered_candidates.json` zawiera oddzielną listę odzyskanych
+  kandydatów, pochodzenie i datę weryfikacji. Po przerwaniu można go
+  odtworzyć z postępu przez uruchomienie offline.
+
+Odzyskanie wymaga zgodności symbolu i giełdy, aktywnego profilu,
+jednoznacznych flag wykluczających ETF, fundusz i ADR oraz dostępnego
+kwartału z przychodem. Pozostałe statusy rozróżniają notowanie nieaktywne,
+niejednoznaczne, niedostępne w danej próbie i oczekujące. HTTP 402 lub pusta
+odpowiedź nie wykluczają instrumentu trwale. Po zakończeniu bieżących
+sprawdzeń można świadomie wrócić do niejednoznacznych i niedostępnych
+przypadków za pomocą `--live --retry-unresolved`. Program zachowa
+użyteczne wyniki endpointów, a ponowne sprawdzenie obejmie te problematyczne.
+
+Główny katalog i zasady jego kompletności pozostają bez zmian. Pliki
+odzyskiwania nie zawierają wartości finansowych ani klucza. Zachowaj je
+w prywatnym katalogu.
