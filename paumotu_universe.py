@@ -271,10 +271,11 @@ def _compact(ticker):
     return re.sub(r'[^A-Z0-9]', '', ticker)
 
 
-def _reconcile(exchange, reference, payload, details=None):
+def _reconcile(exchange, reference, payload, details=None, *, verified_only=False):
     """Nie uznawaj liczby rekordów ani odpowiedzi HTTP 200 za dowód pokrycia."""
     index = {}
     observations = {}
+    disputed = set()
     compact_reference = {}
     for key, listing in reference.items():
         for alias in listing.aliases:
@@ -282,6 +283,11 @@ def _reconcile(exchange, reference, payload, details=None):
             compact_reference.setdefault(_compact(alias), set()).add(key)
 
     def note(reason, *, identifiers=(), rows=(), **extra):
+        if verified_only and reason in (
+            'fmp_exchange_mismatch', 'ambiguous_normalized_alias', 'inconsistent_fmp_exclusion',
+            'fmp_inactive_or_unverified_flags', 'inconsistent_fmp_listing',
+        ):
+            disputed.update(identifiers)
         if details is not None:
             details.append({
                 'exchange': exchange, 'reason': reason,
@@ -376,6 +382,15 @@ def _reconcile(exchange, reference, payload, details=None):
         else:
             reason = 'reference_ticker_without_usable_fmp' if found else 'reference_ticker_absent_from_fmp'
         note(reason, identifiers=[identifier], rows=found, ticker_hints=hints)
+        if verified_only:
+            competing = {other for alias in item.aliases
+                         for other in compact_reference.get(_compact(alias), ())} - {identifier}
+            if competing:
+                note('competing_reference_alias', identifiers={identifier, *competing})
+    if verified_only:
+        for identifier in sorted(disputed & companies.keys()):
+            note('disputed_listing_withheld', identifiers=[identifier], rows=observations.get(identifier, ()))
+            del companies[identifier]
     counts['matched'] = len(companies)
     blocked = ('missing', 'unknown_type', 'conflicts', 'unmatched', 'invalid')
     complete = bool(companies) and len(payload) < LIMIT and not any(counts[key] for key in blocked)
@@ -413,7 +428,7 @@ def _statistics(companies):
     }
 
 
-def _collect(budget, now, request, read_directory, reference_dir=None, *, details=None):
+def _collect(budget, now, request, read_directory, reference_dir=None, *, details=None, verified_only=False):
     references, timestamps = _catalog_reference(budget, now, read_directory, reference_dir)
     companies = []
     exchanges = {}
@@ -432,7 +447,7 @@ def _collect(budget, now, request, read_directory, reference_dir=None, *, detail
         elif not isinstance(payload, list):
             exchanges[exchange] = {'status': 'invalid_response'}
         else:
-            rows, summary = _reconcile(exchange, reference, payload, details)
+            rows, summary = _reconcile(exchange, reference, payload, details, verified_only=verified_only)
             companies.extend(rows)
             exchanges[exchange] = summary
     companies.sort(key=lambda row: (row['exchange'], row['ticker']))

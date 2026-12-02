@@ -253,3 +253,58 @@ Potwierdzone pozycje mają pochodzenie i datę weryfikacji. Kapitalizacja,
 sektor, branża i kraj pozostają puste, jeśli etap odzyskiwania ich nie
 ustalił. `coverage_complete` pozostaje `false`; zakres tej integracji
 obejmuje kandydatów z etapu 2.4. Przechowuj oba pliki lokalnie.
+
+## Etap 2.6 — katalog roboczy bez kompletnej bazy
+
+Wcześniejszy plik diagnostyczny zawiera liczby i rozbieżności. Nie zawiera
+rekordów wszystkich uzgodnionych spółek. Aby uzyskać te rekordy na Windows 10:
+
+1. Pobierz i rozpakuj kod z aktualnej gałęzi `radar-1-4-test`.
+   W folderze z `paumotu_integration.py` wpisz `powershell` w pasku
+   adresu Eksploratora i naciśnij Enter.
+2. Upewnij się, że pliki analizy, postępu i odzyskanych kandydatów z etapu 2.5
+   nadal znajdują się w `%LOCALAPPDATA%\DzikiRadar\dane`. Uruchom:
+
+   ```powershell
+   $python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+   & $python -B .\paumotu_integration.py --refresh-working --max-attempts 30
+   ```
+
+3. Wpisz `TAK`, aby rozpocząć pobieranie przy użyciu istniejącego klucza DPAPI.
+   Standardowo program wykonuje 5 prób HTTP. Wspólny limit 30 obejmuje pliki
+   Nasdaq Trader, FMP i ponowienia. HTTP 401 lub 429 z FMP zatrzymuje dalsze
+   pobieranie. Można wskazać aktualne lokalne pliki Nasdaq Trader opcją
+   `--reference-dir`, opisaną w instrukcji pierwszego uruchomienia.
+4. Sprawdź podsumowanie uzgodnień i decyzji dotyczących odzyskanych akcji.
+   Wpisz ponownie `TAK`, aby zapisać `paumotu_universe_working.json`.
+   Jeśli z którejś giełdy brakuje użytecznej odpowiedzi, zapis zostaje przerwany.
+   Program zachowuje poprzednią migawkę roboczą w pliku `.previous.json`.
+   Pliki wejściowe i reguły zapisu `paumotu_universe.json` pozostają bez zmian.
+
+Odzyskana akcja może uzupełnić bieżącą listę, jeśli oba sprawdzenia mają
+najwyżej 7 dni i bieżący katalog Nasdaq Trader potwierdza to samo notowanie,
+klasę i aliasy, a screener nie zawiera tej pozycji. Jeżeli bieżący screener już
+prawidłowo uzgodnił tę akcję, zostaje jeden wiersz z bieżącymi danymi.
+Przeniesienia, niezgodne dane referencyjne i nieaktualne sprawdzenia pozostają
+w decyzjach do dalszej weryfikacji. Wynik może zawierać mniej niż 21
+odzyskanych wierszy dodanych do bieżących uzgodnień.
+
+### Kontrakt lokalny dla ARGUSA
+
+Czytnik może wymagać `document_type: "paumotu_working_universe"`
+i `schema_version: 1`. `generated_at` to czas bieżącego pobrania w UTC.
+Tablica `companies` zawiera uzgodnione i bezpiecznie odzyskane notowania.
+Kluczem notowania jest para `exchange` i znormalizowane `listing_symbol`
+(z zachowaniem separatora klasy zgodnie z normalizacją PAUMOTU).
+`ticker` pozostaje symbolem do użycia w zapytaniach do dostawcy.
+`share_type`, `share_class` i `share_series` rozróżniają instrumenty,
+a brakujące pola opisowe i kapitalizacja mogą mieć wartość `null`.
+Odzyskane wiersze mają `recovery_provenance`.
+
+`coverage_complete` ma wartość `false` dla tego eksportu roboczego.
+`coverage.exchanges` opisuje stan uzgodnień poszczególnych giełd przed
+uzupełnieniem, `coverage.discrepancies` zawiera bieżące rozbieżności, a
+`decisions` zawiera osobny stan każdego kandydata z odzyskiwania. Te sekcje
+zawierają prywatne szczegóły. Do użycia jako lista notowań służy wyłącznie
+`companies`. Dane potrzebne do dalszej analizy ARGUS powinien sprawdzać
+niezależnie od obecności notowania na liście.

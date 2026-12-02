@@ -1,16 +1,23 @@
 """Lokalny podgląd i zapis katalogu roboczego PAUMOTU."""
 
+import os
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fmp_client import _request
 
 from generate_sector_rotation import _ArgumentParser
 from paumotu_recovery import (
-    ABSENT, PROGRESS, RECOVERED, RESOLUTION, _read_optional, _timestamp,
+    ABSENT, PROGRESS, RECOVERED, RESOLUTION, _fresh, _read_optional, _timestamp,
     classify, prepare_progress, recovered_document, source_candidates,
 )
 from paumotu_universe import (
-    EXCHANGES, OUTPUT, UniverseError, _compact, _market_cap, _private_path,
+    EXCHANGES, FIRST_RUN_LIMIT, OUTPUT, Budget, UniverseError, _collect, _compact,
+    _download_directory, _market_cap, _private_path, _stored_key,
     _save_json, _statistics, _symbol,
 )
+from paumotu_verify import _live_allowed
 from radar_local import LocalError, _update_lock
 
 
@@ -20,11 +27,12 @@ METADATA = ('company_name', 'sector', 'industry', 'country')
 SHARE_FIELDS = ('share_type', 'share_class', 'share_series')
 
 
-def _baseline(data):
+def _baseline(data, *, allow_partial=False):
     if data is None:
         return []
     if (not isinstance(data, dict) or type(data.get('schema_version')) is not int
-            or data['schema_version'] != 1 or data.get('coverage_complete') is not True
+            or data['schema_version'] != 1 or type(data.get('coverage_complete')) is not bool
+            or (not allow_partial and not data['coverage_complete'])
             or not _timestamp(data.get('generated_at')) or not isinstance(data.get('companies'), list)
             or not data['companies']):
         raise UniverseError('Katalog bazowy ma nieobsługiwany format lub niepełne pokrycie.')
@@ -75,8 +83,9 @@ def _matches(index, symbols):
     return {key for symbol in symbols for key in index[_compact(symbol)]}
 
 
-def build_working(base, report, saved, recovered):
-    companies = list(_baseline(base))
+def build_working(base, report, saved, recovered, *, current=None, now=None):
+    companies = list(_baseline(base, allow_partial=current is not None))
+    fresh_absences = _current_absences(current) if current is not None else None
     source, candidates = source_candidates(report)
     if not isinstance(saved, dict) or saved.get('source') != source:
         raise UniverseError('Plik postępu nie odpowiada prywatnej analizie rozbieżności.')
@@ -122,21 +131,54 @@ def build_working(base, report, saved, recovered):
         if _matches(candidate_index, symbols) - {key}:
             decision['decision'] = 'konflikt_kandydatow'
         elif not matches:
-            companies.append(row)
-            decision['decision'] = 'dodany'
+            if current is not None and not all(
+                _fresh(_timestamp(check['checked_at']), now) for check in receipts[key]['checks']
+            ):
+                decision['decision'] = 'nieaktualne_sprawdzenie'
+            elif current is not None and fresh_absences.get(key) != ref:
+                decision['decision'] = 'brak_potwierdzenia_w_biezacym_katalogu'
+            else:
+                companies.append(row)
+                decision['decision'] = 'dodany'
         elif len(matches) == 1 and _same_listing(row, companies[next(iter(matches))], symbols):
             decision['decision'] = 'obecny_w_bazie'
         else:
             decision['decision'] = 'konflikt_z_baza'
 
     companies.sort(key=lambda row: (row['exchange'], _symbol(row['listing_symbol'])))
-    return {
+    result = {
         'schema_version': 1, 'coverage_complete': False, 'metadata_complete': False,
         'base': {'generated_at': base['generated_at'], 'listing_count': len(base['companies'])}
         if base is not None else None,
         'recovery_source': source, 'counts': dict(sorted(Counter(row['decision'] for row in decisions).items())),
         'statistics': _statistics(companies), 'companies': companies, 'decisions': decisions,
     }
+
+    if current is not None:
+        result.update(
+            document_type='paumotu_working_universe',
+            generated_at=base['generated_at'],
+            coverage={
+                'source': base['source'], 'reference_source': base['reference_source'],
+                'reference_creation_et': base['reference_creation_et'],
+                'exchanges': base['exchanges'], 'attempts': current['attempts'],
+                'attempt_limit': current['attempt_limit'], 'discrepancies': current['discrepancies'],
+            },
+        )
+    return result
+
+
+def _current_absences(current):
+    events = []
+    disputed = set()
+    for event in current['discrepancies']:
+        if event['reason'] == ABSENT and len(event['nasdaq_trader']) == 1:
+            events.append({**event, 'typ': 'akcja_zwykla'})
+        else:
+            for row in (*event['nasdaq_trader'], *event.get('ticker_hints', ())):
+                disputed.add(f"{event['exchange']}:{_symbol(row['ticker'])}")
+    return {key: values for key, values in _references({'zdarzenia': events}).items()
+            if key not in disputed}
 
 
 def _same_listing(recovered, existing, aliases):
@@ -146,13 +188,16 @@ def _same_listing(recovered, existing, aliases):
                     for field in SHARE_FIELDS))
 
 
+def _recovery_inputs():
+    return tuple(_read_optional(_private_path(name)) for name in (RESOLUTION, PROGRESS, RECOVERED))
+
+
 def _plan():
     base_path = _private_path(OUTPUT)
     base = _read_optional(base_path)
     if base is None and base_path.exists():
         raise UniverseError('Katalog bazowy zawiera pustą wartość JSON.')
-    return build_working(base, *(_read_optional(_private_path(name))
-                                 for name in (RESOLUTION, PROGRESS, RECOVERED)))
+    return build_working(base, *_recovery_inputs())
 
 
 def _publish(plan, allow_recovered_only):
@@ -164,6 +209,12 @@ def _publish(plan, allow_recovered_only):
                              or 'base' not in previous or not isinstance(previous.get('companies'), list)
                              or previous.get('coverage_complete') is not False):
         raise UniverseError('Istniejący katalog roboczy ma nieobsługiwany format.')
+    if previous is not None and previous.get('document_type') == 'paumotu_working_universe' and (
+        plan.get('document_type') != 'paumotu_working_universe'
+        or _timestamp(previous.get('generated_at')) is None
+        or _timestamp(plan.get('generated_at')) < _timestamp(previous['generated_at'])
+    ):
+        raise UniverseError('Istniejący katalog roboczy wymaga aktualizacji z bieżącego pobrania.')
     if plan['base'] is None:
         if not allow_recovered_only or not plan['companies']:
             raise UniverseError('Brak bazy. Flaga --allow-recovered-only pozwala zapisać same odzyskane akcje.')
@@ -177,26 +228,86 @@ def _publish(plan, allow_recovered_only):
     return True
 
 
+def _show_plan(plan):
+    labels = {
+        'dodany': 'Do dodania', 'obecny_w_bazie': 'Już w bazie',
+        'konflikt_z_baza': 'Konflikty z bazą', 'konflikt_kandydatow': 'Konflikty kandydatów',
+        'konflikt_danych_referencyjnych': 'Konflikty danych referencyjnych',
+        'nieaktualne_sprawdzenie': 'Nieaktualne sprawdzenie',
+        'brak_potwierdzenia_w_biezacym_katalogu': 'Brak potwierdzenia w bieżącym katalogu',
+        'nieaktywny': 'Nieaktywne', 'niedostepny': 'Niedostępne',
+        'niejednoznaczny': 'Niejednoznaczne', 'oczekuje': 'Oczekujące',
+    }
+    for status, label in labels.items():
+        print(f"{label}: {plan['counts'].get(status, 0)}")
+    print(f"Liczba pozycji w katalogu roboczym: {len(plan['companies'])}. Pokrycie niepełne.")
+
+
+def _refresh(args):
+    with _update_lock(_private_path('paumotu_recovery.lock')):
+        with _update_lock(_private_path('paumotu_universe.lock')):
+            recovery = _recovery_inputs()
+            build_working(None, *recovery)
+            try:
+                os.environ['FMP_API_KEY'] = _stored_key()
+            except (OSError, ValueError, RuntimeError, KeyError):
+                raise UniverseError('Nie można odczytać istniejącego klucza DPAPI dla tego konta.') from None
+            budget = Budget(args.max_attempts)
+            details = []
+            try:
+                report, snapshot = _collect(
+                    budget, datetime.now(timezone.utc), _request, _download_directory, args.reference_dir,
+                    details=details, verified_only=True,
+                )
+            finally:
+                os.environ.pop('FMP_API_KEY', None)
+            print(f'Próby HTTP: {budget.attempts}/{budget.limit}')
+            for exchange, summary in report['exchanges'].items():
+                print(f"{exchange} — uzgodnione: {summary.get('matched', 0)}, stan: {summary['status']}")
+            if any(summary['status'] not in ('complete', 'incomplete') or not summary['matched']
+                   for summary in report['exchanges'].values()):
+                raise UniverseError('Nie uzyskano użytecznej odpowiedzi dla każdej giełdy. Zapis przerwany.')
+            current = {'discrepancies': details, 'attempts': budget.attempts, 'attempt_limit': budget.limit}
+            plan = build_working(snapshot, *recovery, current=current, now=datetime.now(timezone.utc))
+            print(f"Rozbieżności w bieżącym pobraniu: {len(details)}")
+            _show_plan(plan)
+            if input('Aby zapisać ten plan lokalnie, wpisz TAK: ').strip().upper() != 'TAK':
+                print('Zapis anulowany.')
+                return 1
+            if build_working(snapshot, *recovery, current=current, now=datetime.now(timezone.utc)) != plan:
+                raise UniverseError('Weryfikacja odzyskanych pozycji straciła aktualność podczas podglądu.')
+            _publish(plan, False)
+            print('Zapisano katalog roboczy.')
+            return 0
+
+
 def main(argv=None):
     parser = _ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='Zapis po potwierdzeniu słowem TAK.')
     parser.add_argument('--allow-recovered-only', action='store_true',
                         help='Zezwól na zapis samych odzyskanych akcji przy braku bazy.')
+    parser.add_argument('--refresh-working', action='store_true',
+                        help='Pobierz lokalnie bieżące notowania i pokaż podgląd przed zapisem.')
+    parser.add_argument('--max-attempts', type=int, default=FIRST_RUN_LIMIT)
+    parser.add_argument('--reference-dir', type=Path)
     args = parser.parse_args(argv)
+    if not 1 <= args.max_attempts <= FIRST_RUN_LIMIT:
+        parser.error('Budżet musi wynosić od 1 do 30 prób.')
+    if args.refresh_working and (args.apply or args.allow_recovered_only):
+        parser.error('Użyj --refresh-working bez opcji trybu offline.')
+    if args.refresh_working and not _live_allowed():
+        print('Pobranie wymaga interaktywnego terminala Windows poza CI. Nie wykonano zapytań.')
+        return 2
     try:
+        if args.refresh_working:
+            if input('Aby rozpocząć pobieranie, wpisz TAK: ').strip().upper() != 'TAK':
+                print('Pobieranie anulowane.')
+                return 1
+            return _refresh(args)
         plan = _plan()
         if plan['base'] is None:
             print('Brak katalogu bazowego. Podgląd obejmuje wyłącznie wyniki odzyskiwania.')
-        labels = {
-            'dodany': 'Do dodania', 'obecny_w_bazie': 'Już w bazie',
-            'konflikt_z_baza': 'Konflikty z bazą', 'konflikt_kandydatow': 'Konflikty kandydatów',
-            'konflikt_danych_referencyjnych': 'Konflikty danych referencyjnych',
-            'nieaktywny': 'Nieaktywne', 'niedostepny': 'Niedostępne',
-            'niejednoznaczny': 'Niejednoznaczne', 'oczekuje': 'Oczekujące',
-        }
-        for status, label in labels.items():
-            print(f"{label}: {plan['counts'].get(status, 0)}")
-        print(f"Liczba pozycji w katalogu roboczym: {len(plan['companies'])}. Pokrycie niepełne.")
+        _show_plan(plan)
         if not args.apply:
             return 0
         if input('Aby zapisać ten plan lokalnie, wpisz TAK: ').strip().upper() != 'TAK':
