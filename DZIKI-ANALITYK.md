@@ -776,3 +776,50 @@ $python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
 
 Podgląd korzysta z istniejącego lokalnego rankingu MDLZ. Sprawdza rozmiar
 nowego formatu bez klucza API i bez zapisywania rezerwacji.
+
+### Etap 3.2f.5 — dopasowanie źródeł i schematu odpowiedzi
+
+Podgląd offline sprawdza identyfikatory źródeł, okresów i pozycje cytatów
+w skompaktowanym wejściu. Liczy źródła z okresem, bez okresu i z zakresem
+`unknown`. Jeżeli odwołania w lokalnym materiale i przygotowanym
+zapytaniu są niespójne, płatne wywołanie nie ruszy.
+
+Kontrakt źródeł i instrukcje mają wersję 5, a schemat odpowiedzi wersję 3.
+Wejście modelu ma jedną listę `period_ids` dla każdego źródła, zbudowaną
+z lokalnych pól `period_id` i `period_ids`. Pole `evidence` oznacza:
+
+- `period_evidence` — źródło ma jedno przypisanie do okresu i może służyć
+  jako podstawa twierdzenia o tym okresie po sprawdzeniu cytatu i zakresu;
+- `multi_period_context` — źródło ma kilka powiązań i może być cytowane
+  dla kontekstu. Same te powiązania nie przypisują liczby do jednego okresu;
+- `context_only` — źródło nie ma potwierdzonego okresu. Można je cytować
+  m.in. w odpowiedzi `missing`, z wartością `null`.
+
+Schemat wymaga okresu i cytatu dla twierdzeń finansowych. Jeśli w wejściu
+brakuje jednoznacznego źródła dla któregokolwiek okresu, schemat dopuszcza
+jedynie wpisy `missing`. Trend jest opcjonalny. Jego wariant jest udostępniany
+przy co najmniej dwóch potencjalnie właściwych okresach tego samego rodzaju.
+Dla standardowych modeli z obsługą Structured Outputs, w tym skonfigurowanego
+`gpt-6.2-astra`, schemat używa ograniczeń tablicy od 2 do 8 obserwacji.
+Identyfikatory modeli dostrajanych (`ft:`) używają wariantu bez tych słów
+kluczowych w zapytaniu. Lokalny walidator zawsze egzekwuje granice i zgodność
+każdego cytatu z jego okresem. Ostateczne przypisanie znaczenia i
+porównywalności dowodu wciąż wymaga weryfikacji człowieka.
+[Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas)
+
+Na Windows 10 uruchom w PowerShell w folderze z aktualnym kodem:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_evidence_contract test_ai_input_tokens test_ai_horizon test_ai_source_contract test_ai_response_diagnostics test_dziki_analityk_ai
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run
+& $python -B .\dziki_analityk_ai.py --revalidate REQUEST_ID
+```
+
+W ostatnim poleceniu użyj identyfikatora oryginalnego zapisu MDLZ. Rejestr
+cytowanych identyfikatorów pokaże, czy `s65` istnieje w zapisanym wejściu,
+jakie ma okresy i zakres. Raport sprawdza to oddzielnie od błędu
+`missing_period`. Historyczna odpowiedź nadal jest oceniana według
+swojego kontraktu i pozostaje bez zmian. Identyfikatory typu `s65` są
+ważne tylko w obrębie jednego zapytania. Wszystkie powyższe polecenia
+działają offline.

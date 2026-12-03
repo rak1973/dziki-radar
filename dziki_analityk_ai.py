@@ -32,9 +32,9 @@ DATABASE = 'dziki_analityk_ai.sqlite3'
 CONFIG = 'dziki_analityk_ai_config.json'
 KEY = 'openai-key.dpapi'
 RESULT = 'dziki_analityk_ai_proposal.json'
-PROMPT_VERSION = 4
-SOURCE_CONTRACT_VERSION = 4
-SCHEMA_VERSION = 2
+PROMPT_VERSION = 5
+SOURCE_CONTRACT_VERSION = 5
+SCHEMA_VERSION = 3
 METRICS = ('total_revenue_growth', 'organic_growth', 'acquisition_effect', 'divestiture_effect',
            'currency_effect', 'structure', 'other')
 KINDS = ('reported_fact', 'interpretation', 'conflict', 'missing')
@@ -47,10 +47,12 @@ Use the supplied CIK and fiscal horizon: four current quarters and four comparis
 Distinguish total revenue, organic growth, acquisitions, divestitures, FX, scope, durations and forecasts.
 Constant currency alone is not organic. An acquisition may still matter after twelve months.
 For every citation use the source ID and exact contiguous text at quotes[source.quote_index].
-Heading indices reference headings and are metadata only. Excerpts and neighbors have independent
-scope and periods. A neighbor without a period cannot establish a dated claim or its numeric value.
+Use evidence=period_evidence only for establishing a financial claim. Its single period_ids entry
+must equal the claim's period_id. Sources marked context_only or multi_period_context can explain context,
+but cannot establish a financial value or period. Do not infer scope or periods from nearby excerpts.
+Use missing with value null when exact evidence is insufficient. A missing item may cite context.
 Copy numeric literals with their units from cited quotes. Otherwise use null. Do not invent numbers.
-One observation has one period. For kind=trend list chronological observations with separate period_id,
+One observation has one period. Trend is optional. Only with 2 to 8 supported observations, list them chronologically with separate period_id,
 source_id, quote and value. Compare literal values, keep comparability unverified and use no numerals
 in trend prose. Use unknown scope when evidence is insufficient. Report conflicts and missing evidence.
 All output is a proposal for human review. Do not score, approve or modify evidence or memory."""
@@ -107,8 +109,60 @@ TREND_CLAIM = _object(
         unit={'type': 'string', 'enum': ['percent']},
     )},
 )
-RESPONSE_SCHEMA = _object(cik={'type': 'integer'},
-                          claims={'type': 'array', 'items': {'anyOf': [SINGLE_CLAIM, TREND_CLAIM]}})
+FINANCIAL_CLAIM = _object(**{
+    **SINGLE_CLAIM['properties'],
+    'kind': {'type': 'string', 'enum': [kind for kind in KINDS if kind != 'missing']},
+    'period_id': STRING,
+    'citations': {**SINGLE_CLAIM['properties']['citations'], 'minItems': 1, 'maxItems': 8},
+})
+MISSING_CLAIM = _object(**{
+    **SINGLE_CLAIM['properties'],
+    'kind': {'type': 'string', 'enum': ['missing']},
+    'value': {'type': 'null'},
+    'citations': {**SINGLE_CLAIM['properties']['citations'], 'maxItems': 8},
+})
+TREND_WITH_BOUNDS = _object(**{
+    **TREND_CLAIM['properties'],
+    'observations': {**TREND_CLAIM['properties']['observations'], 'minItems': 2, 'maxItems': 8},
+})
+
+
+def _period_links(source):
+    plural = source.get('period_ids')
+    return {link for link in (source.get('period_id'), *(plural if isinstance(plural, list) else ()))
+            if isinstance(link, str)}
+
+
+def _evidence_role(links):
+    return 'period_evidence' if len(links) == 1 else 'multi_period_context' if links else 'context_only'
+
+
+def _request_schema(data, model):
+    variants = [MISSING_CLAIM]
+    dated_sources = [item for item in data['sources'] if len(_period_links(item)) == 1]
+    if dated_sources:
+        variants.append(FINANCIAL_CLAIM)
+    slots = {key: slot['offset'] for slot in data['horizon']['quarters'] for key in slot['period_ids']}
+    trend_slots = {}
+    for item in dated_sources:
+        key = next(iter(_period_links(item)))
+        duration = data['periods'].get(key, {}).get('duration')
+        if key in slots and not item.get('forecast') and duration in ('quarter', 'annual', 'ttm'):
+            trend_slots.setdefault(duration, set()).add(slots[key])
+    if any(len(group) >= 2 for group in trend_slots.values()):
+        variants.append(TREND_WITH_BOUNDS)
+    schema = _object(cik={'type': 'integer'},
+                     claims={'type': 'array', 'minItems': 1, 'maxItems': 64, 'items': {'anyOf': variants}})
+    return _without_array_bounds(schema) if model.startswith('ft:') else schema
+
+
+def _without_array_bounds(schema):
+    if isinstance(schema, list):
+        return [_without_array_bounds(item) for item in schema]
+    if isinstance(schema, dict):
+        return {key: _without_array_bounds(value) for key, value in schema.items()
+                if key not in ('minItems', 'maxItems')}
+    return schema
 
 
 def _json(value):
@@ -368,6 +422,8 @@ def _validate_shape(schema, value, field='response', *, claim=None):
         for key in schema['required']:
             _validate_shape(schema['properties'][key], value[key], f'{field}.{key}', claim=claim)
     if type(value) is list:
+        if not schema.get('minItems', 0) <= len(value) <= schema.get('maxItems', len(value)):
+            raise ResponseValidationError('json_schema', field, 'Nieprawidłowa liczba elementów listy.', claim=claim)
         for index, entry in enumerate(value):
             number = index + 1 if field == 'response.claims' else claim
             _validate_shape(schema['items'], entry, f'{field}[{index}]', claim=number)
@@ -412,11 +468,16 @@ def _validate_claim(item, number, data, sources, associations, signatures):
     numeric_refs = refs
     if data.get('source_contract_version', 1) >= 2 and kind != 'missing':
         neighbors = {key for key, _ in refs if sources[key].get('source_role') in ('before', 'after')}
-        if period not in linked_periods and (neighbors or strict):
-            fail('unresolved_source_period', 'period_id', 'Cytaty nie potwierdzają okresu twierdzenia.')
         strict = data.get('source_contract_version', 1) >= 3
+        if data.get('source_contract_version', 1) >= 5:
+            if not any(associations.get(key) == {period} for key, _ in refs):
+                fail('unresolved_source_period', 'period_id', 'Brak cytatu jednoznacznie przypisanego do tego okresu.')
+        elif period not in linked_periods and (neighbors or strict):
+            fail('unresolved_source_period', 'period_id', 'Cytaty nie potwierdzają okresu twierdzenia.')
         numeric_refs = {(key, quote) for key, quote in refs
                         if (not strict and key not in neighbors) or period in associations.get(key, ())}
+        if data.get('source_contract_version', 1) >= 5 and kind != 'missing':
+            numeric_refs = {(key, quote) for key, quote in numeric_refs if associations.get(key) == {period}}
         scope = item['scope']
         if scope != 'unknown':
             scoped = {(key, quote) for key, quote in numeric_refs
@@ -461,7 +522,8 @@ def _trend(item, number, data, sources):
             fail('quote_mismatch', field + '.quote', 'Cytat nie odpowiada przekazanemu źródłu.')
         key = obs['period_id']
         period = data['periods'].get(key)
-        if not period or period.get('duration') != item['duration'] or source.get('period_id') != key:
+        linked = _period_links(source) if data.get('source_contract_version', 1) >= 5 else {source.get('period_id')}
+        if not period or period.get('duration') != item['duration'] or linked != {key}:
             fail('period_mismatch', field + '.period_id', 'Okres nie odpowiada okresowi konkretnego cytatu.')
         if source.get('forecast'):
             fail('trend_forecast', field + '.source_id', 'Trend historyczny wymaga danych historycznych.')
@@ -506,7 +568,9 @@ def _response_errors(response, data):
     version = data.get('source_contract_version', 1)
     if version >= 2:
         for key, item in sources.items():
-            if item.get('period_id'):
+            if version >= 5:
+                associations[key] = _period_links(item)
+            elif item.get('period_id'):
                 associations[key] = {item['period_id']}
             elif version >= 3 and item.get('period_ids'):
                 associations[key] = set(item['period_ids'])
@@ -525,7 +589,16 @@ def _response_errors(response, data):
         field = f'response.claims[{number - 1}]'
         is_trend = version >= 3 and isinstance(item, dict) and item.get('kind') == 'trend'
         try:
-            _validate_shape(TREND_CLAIM if is_trend else SINGLE_CLAIM, item, field, claim=number)
+            if version >= 5:
+                kind = item.get('kind') if isinstance(item, dict) else None
+                schema = TREND_WITH_BOUNDS if is_trend else MISSING_CLAIM if kind == 'missing' else FINANCIAL_CLAIM
+            else:
+                schema = TREND_CLAIM if is_trend else SINGLE_CLAIM
+            if (version >= 5 and isinstance(item, dict) and item.get('kind') in FINANCIAL_CLAIM['properties']['kind']['enum']
+                    and item.get('period_id') is None):
+                raise ResponseValidationError('missing_period', field + '.period_id',
+                                              'Twierdzenie finansowe wymaga jednoznacznego okresu.', claim=number)
+            _validate_shape(schema, item, field, claim=number)
             if is_trend:
                 _trend(item, number, data, sources)
                 signature = _json(item)
@@ -550,8 +623,9 @@ def _request_payload(data):
     quotes, headings, documents = {}, {}, {}
     sources = []
     for item in data['sources']:
-        fields = _fields(item, 'id', 'period_id', 'period_ids', 'period_source', 'scope',
-                         'source_role', 'anchor_source_id', 'memory_status')
+        fields = _fields(item, 'id', 'period_source', 'scope', 'source_role', 'anchor_source_id', 'memory_status')
+        links = _period_links(item)
+        fields.update(period_ids=sorted(links), evidence=_evidence_role(links), scope=item.get('scope', 'unknown'))
         fields['quote_index'] = quotes.setdefault(item['text'], len(quotes))
         if item.get('document_id'):
             fields['document'] = documents.setdefault(item['document_id'], len(documents))
@@ -583,10 +657,81 @@ def _request_payload(data):
     return payload
 
 
+
+def source_link_audit(data, payload=None):
+    """Inwentaryzacja identyfikatorów bez wypisywania cytatów."""
+    sources, issues = {}, []
+    periods = set(data['periods'])
+    for index, source in enumerate(data['sources']):
+        key = source['id']
+        if not _nonempty(key):
+            issues.append(f'sources[{index}].id: nieprawidłowy identyfikator')
+            continue
+        if key in sources:
+            issues.append(f'sources[{index}].id: duplikat')
+        sources[key] = source
+        plural = source.get('period_ids', [])
+        if not isinstance(plural, list) or not all(_nonempty(key) for key in plural):
+            issues.append(f'sources[{index}].period_ids: nieprawidłowa lista')
+        if source.get('period_id') is not None and not _nonempty(source['period_id']):
+            issues.append(f'sources[{index}].period_id: nieprawidłowy identyfikator')
+        if _period_links(source) - periods:
+            issues.append(f'sources[{index}].period_ids: nieznany okres')
+        if source.get('scope', 'unknown') not in SCOPES:
+            issues.append(f'sources[{index}].scope: nieznany zakres')
+    allowed = set(sources)
+    for index, source in enumerate(data['sources']):
+        if source.get('anchor_source_id') and source['anchor_source_id'] not in allowed:
+            issues.append(f'sources[{index}].anchor_source_id: nieznane źródło')
+    for section in ('fragments', 'memory'):
+        for index, item in enumerate(data.get(section, ())):
+            for field in ('source_ids', 'context_source_ids'):
+                if set(item.get(field, ())) - allowed:
+                    issues.append(f'{section}[{index}].{field}: nieznane źródło')
+            if _period_links(item) - periods:
+                issues.append(f'{section}[{index}].period_ids: nieznany okres')
+    for index, slot in enumerate(data.get('horizon', {}).get('quarters', ())):
+        if set(slot['period_ids']) - periods:
+            issues.append(f'horizon.quarters[{index}].period_ids: nieznany okres')
+    if payload is not None:
+        sent = payload['sources']
+        if len(sent) != len(allowed) or {row['id'] for row in sent if _nonempty(row['id'])} != allowed:
+            issues.append('input.sources: identyfikatory różnią się od lokalnych')
+        if payload['periods'] != data['periods']:
+            issues.append('input.periods: okresy różnią się od lokalnych')
+        for index, row in enumerate(sent):
+            local = sources.get(row['id'])
+            if local is None:
+                continue
+            links = _period_links(local)
+            if set(row['period_ids']) != links or row['evidence'] != _evidence_role(links):
+                issues.append(f'input.sources[{index}].period_ids: niezgodne powiązanie')
+            quote_index = row['quote_index']
+            if (type(quote_index) is not int or not 0 <= quote_index < len(payload['quotes'])
+                    or payload['quotes'][quote_index] != local['text']):
+                issues.append(f'input.sources[{index}].quote_index: niezgodny cytat')
+    linked = sum(bool(_period_links(item) & periods) for item in sources.values())
+    unknown = sum(item.get('scope', 'unknown') == 'unknown' for item in sources.values())
+    return {'linked': linked, 'undated': len(sources) - linked, 'unknown_scope': unknown, 'issues': issues}
+
+
+def _audit_summary(audit):
+    print(f"Źródła z okresem: {audit['linked']}. Bez okresu: {audit['undated']}. "
+          f"Zakres nieustalony: {audit['unknown_scope']}. Niespójności identyfikatorów: {len(audit['issues'])}.")
+    for issue in audit['issues'][:6]:
+        print(f' • {issue}')
+
+
+def _require_consistent_input(data, payload):
+    if source_link_audit(data, payload)['issues']:
+        raise InterpretationError('Niespójne identyfikatory materiału. Sprawdź podsumowanie w dry-run.')
+
 def request_body(data, model):
-    return {'model': model, 'instructions': INSTRUCTIONS, 'input': _json(_request_payload(data)),
+    payload = _request_payload(data)
+    _require_consistent_input(data, payload)
+    return {'model': model, 'instructions': INSTRUCTIONS, 'input': _json(payload),
             'text': {'format': {'type': 'json_schema', 'name': 'financial_interpretation',
-                                'strict': True, 'schema': RESPONSE_SCHEMA}}}
+                                'strict': True, 'schema': _request_schema(data, model)}}}
 
 
 def token_breakdown(body):
@@ -797,17 +942,49 @@ def _save_rejection(request_id, error, payload, data):
     return path.name
 
 
+
+def _show_replay_sources(response, data):
+    sources = {item['id']: item for item in data['sources']}
+    mentions = set()
+    claims = response.get('claims') if isinstance(response, dict) else None
+    for claim in claims if isinstance(claims, list) else ():
+        if not isinstance(claim, dict):
+            continue
+        for field in ('citations', 'observations'):
+            entries = claim.get(field)
+            if isinstance(entries, list):
+                mentions.update(item['source_id'] for item in entries if isinstance(item, dict)
+                                and isinstance(item.get('source_id'), str))
+    unknown = 0
+    for key in sorted(mentions):
+        source = sources.get(key)
+        if source is None:
+            unknown += 1
+        if not re.fullmatch(r's[0-9]{1,5}|[a-f0-9]{16,24}', key):
+            continue
+        if source is None:
+            print(f'Źródło {key}: brak w zapisanym wejściu.')
+            continue
+        links = sorted(link for link in _period_links(source) if re.fullmatch(r'p[0-9]{1,5}|[a-f0-9]{16,24}', link))
+        scope = source.get('scope', 'unknown')
+        print(f"Źródło {key}: istnieje. Okresy: {', '.join(links) or 'brak'}. "
+              f"Zakres: {scope if scope in SCOPES else 'unknown'}.")
+    print(f'Nieznane identyfikatory w odpowiedzi: {unknown}.')
+
 def _revalidate(request_id):
     packet = _read_optional(_diagnostic_path(request_id))
     if (not _v1(packet) or packet.get('request_id') != request_id
-            or packet.get('validator_schema_version') not in (1, SCHEMA_VERSION)):
+            or packet.get('validator_schema_version') not in (1, 2, SCHEMA_VERSION)):
         raise InterpretationError('Brak zgodnego lokalnego zapisu diagnostycznego dla tego wywołania.')
     replay = packet.get('replay')
     if not isinstance(replay, dict):
         raise InterpretationError('Zapis zawiera tylko opis błędu. Materiał do odtworzenia został pominięty.')
-    if replay['input'].get('source_contract_version', 1) not in (1, 2, 3, SOURCE_CONTRACT_VERSION):
+    if replay['input'].get('source_contract_version', 1) not in (1, 2, 3, 4, SOURCE_CONTRACT_VERSION):
         raise InterpretationError('Nieobsługiwana wersja kontraktu źródeł zapisu diagnostycznego.')
-    errors = _response_errors(_parse_response(replay['response']), replay['input'])
+    response = _parse_response(replay['response'])
+    _audit_summary(source_link_audit(replay['input']))
+    _show_replay_sources(response, replay['input'])
+    errors = _response_errors(response, replay['input'])
     if errors:
         for error in errors:
             print(error)
@@ -844,8 +1021,8 @@ def interpret(data, settings, ledger, adapter_factory, *, warn=lambda: None,
     budget = ledger.status()
     if budget['settled'] + budget['reserved'] + estimate >= STOP:
         raise LedgerError('Blokada budżetu AI przy 9,60 USD. Nie wysłano płatnego zapytania.')
-    adapter = adapter_factory()
     body = request_body(data, model)
+    adapter = adapter_factory()
     try:
         count = adapter.count(body)
     except ProviderError:
@@ -1054,6 +1231,8 @@ def main(argv=None):
                 print('Podgląd używa cennika syntetycznego. Brak konfiguracji płatnego modelu.')
             print(f"Dry-run • cache: {'trafienie' if cache_hit else 'brak'} • "
                   f"maks. szacunek nowego wywołania: {estimate/1_000_000:.6f} USD.")
+            projection = _request_payload(data)
+            _audit_summary(source_link_audit(data, projection))
             body = request_body(data, model)
             print(_token_summary(body, input_cap))
             print('Rzeczywista liczba tokenów: niedostępna offline.')

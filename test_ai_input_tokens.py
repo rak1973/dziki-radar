@@ -80,7 +80,7 @@ class InputTokenTests(unittest.TestCase):
         for local, wire in zip(data['sources'], sent['sources']):
             self.assertEqual(wire['id'], local['id'])
             self.assertEqual(sent['quotes'][wire['quote_index']], local['text'])
-            self.assertEqual(wire['period_id'], local['period_id'])
+            self.assertEqual(set(wire['period_ids']), ai._period_links(local))
         self.assertEqual(sent['memory'][0]['details'], data['memory'][0]['details'])
         self.assertEqual(len({item['document'] for item in sent['sources']}), 2)
         old = {key: value for key, value in data.items() if key != 'memory_hash'}
