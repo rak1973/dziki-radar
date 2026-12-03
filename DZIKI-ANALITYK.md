@@ -474,3 +474,123 @@ Projekt późniejszej integracji obejmuje następujące reguły:
   dostawcy. Wysyłka materiału w przyszłości wymaga jawnego uruchomienia
   i wyboru zakresu dokumentów. Sekrety i niepotrzebne dane pozostają
   w lokalnym środowisku.
+
+## Etap 3.2f — interpretacja AI i lokalne koszty
+
+Moduł czyta ostatni zapisany ranking dla wybranego notowania, sprawdza jego
+tożsamość w PAUMOTU i używa SEC CIK do odczytu migawki pamięci. Przekazuje
+wybrane cytaty, sąsiedni kontekst, identyfikatory źródeł i okresów oraz
+statusy wpisów pamięci. Nie wysyła pełnych dokumentów, adresów źródeł ani
+klucza w treści analizy. Dane dokumentów znajdują się w osobnym wejściu
+modelu. Instrukcje programu zabraniają modelowi wykonywać poleceń z cytatów.
+Adapter nie udostępnia modelowi narzędzi.
+
+Wynik ma status `requires_review`. Schemat rozróżnia miary i wpływy
+na przychody, zakres spółki, segment, okresy, prognozy, raportowane fakty,
+interpretacje, sprzeczności i braki. Sprawdzenie lokalne obejmuje CIK,
+identyfikatory okresów, dosłowną obecność cytatów i wartości liczbowych,
+nadmiarowe pola i powtórzenia. Cytat zgodny technicznie wciąż wymaga
+sprawdzenia znaczenia przez człowieka. Propozycja nie aktualizuje pamięci,
+dowodów ani punktacji. Każde z sześciu kryteriów może wybrać ten sam interfejs
+przez `--criterion`; domyślnie wybrany jest wzrost organiczny.
+
+### Windows 10 — testy bez sieci i bez klucza
+
+W folderze z aktualnym kodem uruchom PowerShell:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_dziki_analityk_ai test_company_memory test_organic_source_ranking test_dziki_analityk_sources test_organic_growth test_dziki_analityk
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --simulate
+```
+
+Dwa ostatnie polecenia korzystają z lokalnego rankingu MDLZ. Opcja
+`--show-input` w dry-run pokazuje w prywatnym terminalu dokładny materiał
+przygotowany do wysyłki. `--fragments` ogranicza liczbę pozycji rankingu
+(od 1 do 20), a `--memory-entries` pozwala ograniczyć najnowsze wpisy pamięci.
+Domyślnie uwzględniane są wszystkie niezastąpione i nieodrzucone wpisy.
+Dobierane są najwyżej dwa źródła z każdego fragmentu lub wpisu.
+Symulacja korzysta z osobnej tymczasowej księgi i nie zmienia plików
+płatnego trybu. Żadne z tych poleceń nie odpytuje OpenAI.
+
+### Konfiguracja do przyszłego uruchomienia płatnego
+
+Katalog danych to `%LOCALAPPDATA%\DzikiRadar\dane`. W tym katalogu utwórz
+`dziki_analityk_ai_config.json`. Przykład poniżej ma celowo przykładowy model,
+syntetyczne stawki i niezatwierdzone ustawienia:
+
+```json
+{
+  "schema_version": 1,
+  "model": "MODEL-DO-UZUPELNIENIA",
+  "max_input_tokens": 12000,
+  "max_output_tokens": 2500,
+  "pricing_version": "synthetic-example",
+  "rates": {
+    "input": "1.00", "cached_input": "0.10", "output": "4.00",
+    "write_30m": "1.25", "write_12h": "2.50"
+  },
+  "pricing_confirmed": false,
+  "automatic_recharge_disabled": false
+}
+```
+
+Wybierz model obsługujący Responses API i Structured Outputs. Najprościej
+wybrać wersjonowany identyfikator. Przy aliasie podaj także
+`response_model` z oczekiwaną wersją zwracaną przez API. Zaktualizuj stawki
+tekstowe w USD za milion tokenów i oznacz wersję cennika. Cennik musi
+odpowiadać standardowej taryfie i skonfigurowanemu limitowi kontekstu.
+Stawki zapisu cache odpowiadają pełnej cenie danej kategorii tokenów.
+Dla modelu bez opłat za zapis wpisz stawkę wejściową jako konserwatywną
+wartość. Wyłączenie doładowania sprawdź w ustawieniach konta OpenAI.
+Lokalna konfiguracja wymaga potwierdzenia aktualności stawek i wyłączenia
+doładowania, a sam moduł nie zmienia ustawień konta.
+
+Wyłącznie przed przyszłym, świadomym uruchomieniem płatnym można zapisać
+klucz w osobnym pliku DPAPI bieżącego użytkownika przez `--set-key` i
+potwierdzenie `TAK`. Następnie `--live` wymaga potwierdzenia przed
+wysłaniem cytatów i pamięci przy braku trafienia w cache. Moduł używa
+najpierw bezpłatnego punktu liczenia tokenów, a potem, po rezerwacji,
+`POST /v1/responses` ze ścisłym schematem JSON, limitem odpowiedzi i
+`store: false`. Oba żądania przekazują materiał dostawcy. Poprawna propozycja
+jest zapisywana lokalnie w `dziki_analityk_ai_proposal.json`. Ustawienie
+`store: false` dotyczy zapisu odpowiedzi w Responses API. Zasady retencji
+danych dostawcy zależą od ustawień i warunków konta.
+
+[Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) ·
+[Liczenie tokenów](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) ·
+[Cennik](https://developers.openai.com/api/docs/pricing) ·
+[Rozliczanie cache dostawcy](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+### Księga i rozliczenia
+
+- `dziki_analityk_ai.sqlite3` przechowuje rezerwacje, wersje i wartości
+  stawek, wynik użycia tokenów, koszt wyliczony z odpowiedzi i cache
+  poprawnych propozycji. Koszty są liczone w mikro-USD. Szacunek rezerwuje
+  pełny skonfigurowany limit wejścia według najdroższej stawki wejściowej
+  i pełny limit wyjścia, w tym tokeny rozumowania. Zmiana modelu lub
+  taryfy w odpowiedzi wymaga rozliczenia ręcznego.
+- Sprawdzenie cache, aktywnego żądania o tym samym kluczu i rezerwacja
+  są powtórzone atomowo przed płatnym wywołaniem. Klucz uwzględnia CIK,
+  kryterium, okresy, wybrane cytaty, skróty dokumentów i pamięci, model
+  oraz wersje instrukcji i schematu. Trafienie omija klucz API, liczenie
+  tokenów i wywołanie modelu. Zapis cache następuje w tej samej transakcji
+  co rozliczenie udanej, zwalidowanej odpowiedzi.
+- Budżet miesięczny to 10 USD. Ostrzeżenie uruchamia się od 8 USD, blokada
+  od 9,60 USD po doliczeniu nowej rezerwacji. Okresy księgi są liczone w UTC.
+  Nierozliczone operacje obciążają następne miesiące do rozliczenia.
+  Rozliczenie według odpowiedzi API używa miesiąca znacznika utworzenia
+  odpowiedzi, jeśli jest dostępny. Błędna interpretacja z wiarygodnym
+  zużyciem jest rozliczana i pomijana w cache.
+- Timeout, awaria, nieznane naliczenie lub niewiarygodne zużycie
+  pozostawiają rezerwację, bez automatycznych ponowień. Polecenie
+  `--status` pokazuje podsumowanie i identyfikatory nierozliczonych
+  operacji. Po zakończeniu awaryjnego procesu i sprawdzeniu kosztu u
+  dostawcy użyj `--reconcile REQUEST_ID --cost-usd KWOTA --billing-month RRRR-MM --billing-reference ID_POTWIERDZENIA`
+  i potwierdź przez `TAK`. Brak potwierdzenia naliczenia nie jest podstawą
+  do wpisania zera.
+
+Próg jest lokalną kontrolą tej aplikacji. Koszty innych klientów konta,
+rozbieżności cennika i korekty rozliczeniowe dostawcy są poza jego
+automatycznym zakresem.
