@@ -594,3 +594,46 @@ danych dostawcy zależą od ustawień i warunków konta.
 Próg jest lokalną kontrolą tej aplikacji. Koszty innych klientów konta,
 rozbieżności cennika i korekty rozliczeniowe dostawcy są poza jego
 automatycznym zakresem.
+
+### Etap 3.2f.1 — diagnostyka odrzuconej odpowiedzi AI
+
+Walidator raportuje kod błędu, ścieżkę pola i, gdy ma zastosowanie,
+numer twierdzenia. Przykład to `[quote_mismatch] twierdzenie nr 2,
+pole response.claims[1].citations[0].quote`. Numer twierdzenia jest
+liczony od 1, a indeksy w ścieżce JSON od 0. Osobne kody rozróżniają m.in.
+nieznane źródło, niedosłowny cytat, liczbę bez pokrycia, brak lub niezgodność
+okresu, błąd składni lub schematu JSON, niekompletną odpowiedź i odmowę.
+Komunikat nie wypisuje tekstu odpowiedzi ani cytatów.
+
+Po rozliczeniu odrzuconej interpretacji program próbuje atomowo zapisać
+`da-ai-rejected-<REQUEST_ID>.json` w `%LOCALAPPDATA%\DzikiRadar\dane`.
+Każde nowe wywołanie ma własny plik. Zapis zawiera błąd i minimalne dane
+potrzebne do odtworzenia walidacji: treść odpowiedzi, cytaty i powiązania
+ze źródłami oraz okresami. Nagłówki HTTP, pełne migawki pamięci i klucze
+API są pomijane. Gdy materiał wygląda na zawierający dane uwierzytelniające,
+program zapisuje sam opis błędu. Plik może zawierać prywatny materiał
+finansowy i powinien zostać w lokalnym katalogu. Zapis błędu nie trafia
+do cache udanej analizy. Jeśli pliku nie da się zapisać, rozliczenie
+i pierwotna diagnoza pozostają dostępne odpowiednio w księdze i terminalu.
+
+Testy na Windows 10, uruchamiane w folderze z aktualnym kodem:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_response_diagnostics test_dziki_analityk_ai
+```
+
+Jeśli masz już plik diagnostyczny, skopiuj z jego nazwy sam 32-znakowy
+identyfikator i użyj go zamiast `REQUEST_ID`:
+
+```powershell
+& $python -B .\dziki_analityk_ai.py --revalidate REQUEST_ID
+```
+
+Odtworzenie korzysta z zapisanej kopii danych wejściowych. Działa bez
+klucza, sieci, bieżącego rankingu i aktualnej pamięci. Kod wyjścia 1
+oznacza, że walidacja nadal odrzuca odpowiedź lub brakuje zapisu. Nawet
+przy kodzie 0 tryb odczytu niczego nie zatwierdza ani nie zapisuje jako
+propozycji. Wersja sprzed poprawki przechowywała informację o koszcie
+odrzuconej analizy, a nie jej treść. Tego zapisu księgi nie można użyć
+do odtworzenia treści tamtej odpowiedzi.

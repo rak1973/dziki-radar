@@ -56,6 +56,15 @@ class InterpretationError(ValueError):
     """Przewidywalny błąd danych interpretacji."""
 
 
+class ResponseValidationError(InterpretationError):
+    """Diagnostyka bez interpolowania treści odpowiedzi dostawcy."""
+
+    def __init__(self, code, field, reason, *, claim=None):
+        self.details = {'code': code, 'field': field, 'claim': claim, 'reason': reason}
+        location = f'twierdzenie nr {claim}, ' if claim is not None else ''
+        super().__init__(f'[{code}] {location}pole {field}. {reason}')
+
+
 class ProviderError(RuntimeError):
     def __init__(self, *, rejected=False):
         super().__init__('OpenAI nie zwróciło poprawnej odpowiedzi HTTP.')
@@ -170,29 +179,85 @@ def cache_key(data, model, response_model=None):
                   'response_schema_version': SCHEMA_VERSION})
 
 
-def _validate_shape(schema, value):
+def _validate_shape(schema, value, field='response', *, claim=None):
     kinds = schema['type']
     if isinstance(kinds, str):
         kinds = [kinds]
     checks = {'object': dict, 'array': list, 'integer': int, 'string': str, 'null': type(None)}
     if type(value) not in tuple(checks[kind] for kind in kinds):
-        raise InterpretationError('Nieprawidłowy typ w odpowiedzi modelu.')
+        raise ResponseValidationError('json_schema', field, 'Nieprawidłowy typ.', claim=claim)
     if 'enum' in schema and value not in schema['enum']:
-        raise InterpretationError('Niedozwolona kategoria w odpowiedzi modelu.')
+        raise ResponseValidationError('json_schema', field, 'Niedozwolona kategoria.', claim=claim)
     if type(value) is dict:
+        for key in schema['required']:
+            if key not in value:
+                raise ResponseValidationError('json_schema', f'{field}.{key}', 'Brak wymaganego pola.', claim=claim)
         if set(value) != set(schema['required']):
-            raise InterpretationError('Odpowiedź modelu ma nieprawidłowe pola.')
-        for key, entry in value.items():
-            _validate_shape(schema['properties'][key], entry)
+            raise ResponseValidationError('json_schema', field, 'Obiekt zawiera pola spoza schematu.', claim=claim)
+        for key in schema['required']:
+            _validate_shape(schema['properties'][key], value[key], f'{field}.{key}', claim=claim)
     if type(value) is list:
-        for entry in value:
-            _validate_shape(schema['items'], entry)
+        for index, entry in enumerate(value):
+            number = index + 1 if field == 'response.claims' else claim
+            _validate_shape(schema['items'], entry, f'{field}[{index}]', claim=number)
+
+
+def _validate_claim(item, number, data, sources, associations, signatures):
+    def fail(code, field, reason):
+        raise ResponseValidationError(code, f'response.claims[{number - 1}].{field}', reason, claim=number)
+
+    period, kind, citations = (item[key] for key in ('period_id', 'kind', 'citations'))
+    if not _nonempty(item['statement']) or len(item['statement']) > 2000:
+        fail('json_schema', 'statement', 'Pusty lub zbyt długi opis.')
+    if len(citations) > 8:
+        fail('json_schema', 'citations', 'Zbyt wiele cytatów.')
+    if period is not None:
+        if period not in data['periods']:
+            fail('unknown_period', 'period_id', 'Identyfikatora nie ma w przekazanych okresach.')
+        if item['duration'] != 'unknown' and data['periods'][period].get('duration', item['duration']) != item['duration']:
+            fail('period_mismatch', 'duration', 'Rodzaj okresu nie odpowiada jego identyfikatorowi.')
+    if kind != 'missing' and period is None:
+        fail('missing_period', 'period_id', 'Twierdzenie wymaga okresu.')
+    if kind != 'missing' and not citations:
+        fail('missing_citation', 'citations', 'Twierdzenie wymaga cytatu.')
+    if kind == 'missing' and item['value'] is not None:
+        fail('unsupported_number', 'value', 'Brak danych nie może zawierać wartości.')
+    refs = set()
+    for index, citation in enumerate(citations):
+        key, quote = citation['source_id'], citation['quote']
+        if key not in sources:
+            fail('unknown_source', f'citations[{index}].source_id', 'Identyfikatora nie ma w przekazanych źródłach.')
+        if len(quote.strip()) < 4 or quote not in sources[key]:
+            fail('quote_mismatch', f'citations[{index}].quote', 'Cytat nie odpowiada przekazanemu źródłu.')
+        if (key, quote) in refs:
+            fail('duplicate_citation', f'citations[{index}]', 'Powtórzony cytat w twierdzeniu.')
+        refs.add((key, quote))
+    if kind == 'conflict' and len({key for key, _ in refs}) < 2:
+        fail('conflict_sources', 'citations', 'Sprzeczność wymaga różnych źródeł.')
+    linked_periods = {label for key, _ in refs for label in associations.get(key, ())}
+    if kind != 'missing' and linked_periods and period not in linked_periods:
+        fail('period_mismatch', 'period_id', 'Cytaty wskazują inny okres.')
+
+    def in_citations(literal):
+        pattern = r'(?<![\w.+−-])' + re.escape(literal) + r'(?!\w|[.,][0-9])'
+        return any(re.search(pattern, quote) for _, quote in refs)
+
+    value = item['value']
+    if value is not None and (not _nonempty(value) or not in_citations(value)):
+        fail('unsupported_number', 'value', 'Wartości nie ma w przytoczonym cytacie.')
+    numbers = re.findall(r'(?<!\w)[+−-]?[0-9]+(?:[.,][0-9]+)*(?:\s*%|\b)', item['statement'])
+    if any(not in_citations(number) for number in numbers):
+        fail('unsupported_number', 'statement', 'Co najmniej jednej liczby nie ma w przytoczonym cytacie.')
+    signature = _json({**item, 'citations': sorted(refs)})
+    if signature in signatures:
+        fail('duplicate_claim', 'statement', 'Powtórzone twierdzenie modelu.')
+    signatures.add(signature)
 
 
 def validate_response(response, data):
     _validate_shape(RESPONSE_SCHEMA, response)
     if response['cik'] != data['cik']:
-        raise InterpretationError('Model zwrócił innego emitenta.')
+        raise ResponseValidationError('issuer_mismatch', 'response.cik', 'Model zwrócił innego emitenta.')
     sources = {item['id']: item['text'] for item in data['sources']}
     associations = {}
     for item in data['fragments']:
@@ -202,48 +267,10 @@ def validate_response(response, data):
     signatures = set()
     claims = response['claims']
     if not 1 <= len(claims) <= 64:
-        raise InterpretationError('Odpowiedź wymaga od 1 do 64 twierdzeń lub braków danych.')
-    for item in claims:
-        period = item['period_id']
-        kind = item['kind']
-        citations = item['citations']
-        if not _nonempty(item['statement']) or len(item['statement']) > 2000 or len(citations) > 8:
-            raise InterpretationError('Nieprawidłowa długość twierdzenia lub listy cytatów.')
-        if period is not None and (period not in data['periods'] or (
-            item['duration'] != 'unknown' and data['periods'][period].get('duration', item['duration']) != item['duration']
-        )):
-            raise InterpretationError('Twierdzenie odwołuje się do nieznanego lub niezgodnego okresu.')
-        if kind != 'missing' and (not citations or period is None):
-            raise InterpretationError('Twierdzenie wymaga okresu i cytatu.')
-        if kind == 'missing' and item['value'] is not None:
-            raise InterpretationError('Brak danych nie może zawierać wartości.')
-        refs = set()
-        for citation in citations:
-            key, quote = citation['source_id'], citation['quote']
-            if key not in sources or len(quote.strip()) < 4 or quote not in sources[key]:
-                raise InterpretationError('Cytat nie odpowiada przekazanemu źródłu.')
-            pair = key, quote
-            if pair in refs:
-                raise InterpretationError('Powtórzony cytat w twierdzeniu.')
-            refs.add(pair)
-        if kind == 'conflict' and len({key for key, _ in refs}) < 2:
-            raise InterpretationError('Sprzeczność wymaga różnych źródeł.')
-        linked_periods = {label for key, _ in refs for label in associations.get(key, ())}
-        if kind != 'missing' and linked_periods and period not in linked_periods:
-            raise InterpretationError('Cytaty wskazują inny okres.')
-        def in_citations(literal):
-            pattern = r'(?<![\w.+−-])' + re.escape(literal) + r'(?!\w|[.,][0-9])'
-            return any(re.search(pattern, quote) for _, quote in refs)
-
-        value = item['value']
-        numbers = re.findall(r'(?<!\w)[+−-]?[0-9]+(?:[.,][0-9]+)*(?:\s*%|\b)', item['statement'])
-        if (value is not None and (not _nonempty(value) or not in_citations(value))
-                or any(not in_citations(number) for number in numbers)):
-            raise InterpretationError('Wartości nie ma w przytoczonym cytacie.')
-        signature = _json({**item, 'citations': sorted(refs)})
-        if signature in signatures:
-            raise InterpretationError('Powtórzone twierdzenie modelu.')
-        signatures.add(signature)
+        raise ResponseValidationError('json_schema', 'response.claims',
+                                      'Odpowiedź wymaga od 1 do 64 twierdzeń lub braków danych.')
+    for number, item in enumerate(claims, 1):
+        _validate_claim(item, number, data, sources, associations, signatures)
     return response
 
 
@@ -286,7 +313,7 @@ class OpenAIAdapter:
             if len(raw) > 2_000_000 or self._key.encode() in raw:
                 raise ProviderError()
             payload = json.loads(raw)
-            if not isinstance(payload, dict) or self._key in _json(payload):
+            if not isinstance(payload, dict) or self._key in _expand_unicode(_json(payload)):
                 raise ProviderError()
             return payload
         except (OSError, ValueError, http.client.HTTPException):
@@ -318,23 +345,121 @@ class SimulatedAdapter:
                 ]}]}
 
 
+def _response_text(payload):
+    status = payload.get('status')
+    if status == 'incomplete':
+        details = payload.get('incomplete_details')
+        reason = details.get('reason') if isinstance(details, dict) else None
+        reasons = {'max_output_tokens': 'Osiągnięto limit tokenów wyjściowych.',
+                   'content_filter': 'Generowanie przerwał filtr treści.'}
+        message = reasons.get(reason, 'API oznaczyło odpowiedź jako niekompletną.') if isinstance(reason, str) else (
+            'API oznaczyło odpowiedź jako niekompletną.'
+        )
+        raise ResponseValidationError('incomplete_response', 'status', message)
+    if status != 'completed':
+        raise ResponseValidationError('response_status', 'status', 'Brak statusu zakończonej odpowiedzi.')
+    if not isinstance(payload.get('output'), list):
+        raise ResponseValidationError('response_envelope', 'output', 'Oczekiwano listy elementów odpowiedzi.')
+    content = []
+    for index, item in enumerate(payload['output']):
+        path = f'output[{index}]'
+        if not isinstance(item, dict) or item.get('type') not in ('reasoning', 'message'):
+            raise ResponseValidationError('response_envelope', f'{path}.type', 'Niedozwolony element odpowiedzi.')
+        if item['type'] == 'reasoning' or item.get('role') != 'assistant':
+            continue
+        if not isinstance(item.get('content'), list):
+            raise ResponseValidationError('response_envelope', f'{path}.content', 'Oczekiwano listy treści.')
+        for part_index, part in enumerate(item['content']):
+            field = f'{path}.content[{part_index}]'
+            if not isinstance(part, dict):
+                raise ResponseValidationError('response_envelope', field, 'Nieprawidłowa treść wiadomości.')
+            if part.get('type') == 'refusal':
+                raise ResponseValidationError('model_refusal', f'{field}.type', 'Model odmówił odpowiedzi.')
+            content.append((field, part))
+    if len(content) != 1:
+        raise ResponseValidationError('response_envelope', 'output', 'Oczekiwano jednej treści tekstowej modelu.')
+    field, part = content[0]
+    if part.get('type') != 'output_text' or not isinstance(part.get('text'), str):
+        raise ResponseValidationError('response_envelope', field, 'Brak poprawnego pola tekstowego odpowiedzi.')
+    return field + '.text', part['text']
+
+
 def _proposal(payload, data):
+    field, text = _response_text(payload)
     try:
-        if payload['status'] != 'completed':
-            raise InterpretationError('Odpowiedź modelu jest niekompletna.')
-        if any(item['type'] not in ('reasoning', 'message') for item in payload['output']):
-            raise InterpretationError('Odpowiedź zawiera niedozwolony typ danych.')
-        content = [part for item in payload['output'] if item['type'] == 'message'
-                   and item.get('role') == 'assistant' for part in item['content']]
-        if len(content) != 1 or content[0]['type'] != 'output_text':
-            raise InterpretationError('Model odmówił lub nie dostarczył ustrukturyzowanej odpowiedzi.')
-        response = validate_response(json.loads(content[0]['text']), data)
-    except (TypeError, KeyError, ValueError):
-        raise InterpretationError('Odpowiedź modelu nie przeszła walidacji.') from None
+        response = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ResponseValidationError('json_syntax', field,
+                                      f'Nieprawidłowy JSON w wierszu {error.lineno}, kolumnie {error.colno}.') from None
+    except (ValueError, RecursionError):
+        raise ResponseValidationError('json_syntax', field, 'Nie udało się odczytać JSON.') from None
+    response = validate_response(response, data)
     ids = {ref['source_id'] for claim in response['claims'] for ref in claim['citations']}
     return {'schema_version': SCHEMA_VERSION, 'prompt_version': PROMPT_VERSION, 'status': 'requires_review',
             'model': payload['model'], 'criterion': data['criterion'], 'response': response,
             'periods': data['periods'], 'sources': [source for source in data['sources'] if source['id'] in ids]}
+
+
+def _diagnostic_path(request_id):
+    if not isinstance(request_id, str) or not re.fullmatch(r'[a-f0-9]{32}', request_id):
+        raise InterpretationError('Wymagany 32-znakowy identyfikator lokalnego wywołania.')
+    return _private_path(f'da-ai-rejected-{request_id}.json')
+
+
+def _diagnostic_payload(payload):
+    def select(value, *keys):
+        if not isinstance(value, dict):
+            return None
+        return {key: value[key] if not isinstance(value[key], (list, dict)) else None
+                for key in keys if key in value}
+
+    excerpt = select(payload, 'status', 'model')
+    excerpt['incomplete_details'] = select(payload.get('incomplete_details'), 'reason')
+    excerpt['output'] = None
+    if isinstance(payload.get('output'), list):
+        excerpt['output'] = []
+        for item in payload['output']:
+            entry = select(item, 'type', 'role')
+            if entry is not None and isinstance(item.get('content'), list):
+                entry['content'] = [select(part, 'type', 'text', 'refusal') for part in item['content']]
+            excerpt['output'].append(entry)
+    return excerpt
+
+
+def _expand_unicode(text):
+    return re.sub(r'\\u([0-9A-Fa-f]{4})', lambda match: chr(int(match[1], 16)), text)
+
+
+def _save_rejection(request_id, error, payload, data):
+    # Zapis obejmuje tylko pola potrzebne przy odtworzeniu walidacji.
+    # Nie zapisuj koperty transportu, usage ani pełnej migawki pamięci.
+    replay = {'response': _diagnostic_payload(payload),
+              'input': {'cik': data['cik'], 'criterion': data['criterion'], 'periods': data['periods'],
+                        'sources': [{key: item[key] for key in ('id', 'text')} for item in data['sources']],
+                        'fragments': [{key: item[key] for key in ('period_id', 'source_ids')}
+                                      for item in data['fragments']]}}
+    serialized = _expand_unicode(_json(replay))
+    contains_credentials = re.search(
+        r'(?i)\b(?:authorization|x-api-key)\b|\bBearer\s+\S+|\bsk-[a-z0-9_-]+', serialized
+    )
+    packet = {'schema_version': 1, 'validator_schema_version': SCHEMA_VERSION, 'request_id': request_id,
+              'error': error.details, 'replay': None if contains_credentials else replay}
+    path = _diagnostic_path(request_id)
+    _save_json(path, packet)
+    return path.name
+
+
+def _revalidate(request_id):
+    packet = _read_optional(_diagnostic_path(request_id))
+    if (not _v1(packet) or packet.get('request_id') != request_id
+            or packet.get('validator_schema_version') != SCHEMA_VERSION):
+        raise InterpretationError('Brak zgodnego lokalnego zapisu diagnostycznego dla tego wywołania.')
+    replay = packet.get('replay')
+    if not isinstance(replay, dict):
+        raise InterpretationError('Zapis zawiera tylko opis błędu. Materiał do odtworzenia został pominięty.')
+    _proposal(replay['response'], replay['input'])
+    print('Walidacja offline zakończyła się prawidłowo. Wyniku nie zapisano jako propozycji.')
+    return 0
 
 
 def _cached(analysis, data, model):
@@ -351,7 +476,8 @@ def _provider_id(payload):
     return value if isinstance(value, str) and re.fullmatch(r'resp_[A-Za-z0-9_-]{1,120}', value) else None
 
 
-def interpret(data, settings, ledger, adapter_factory, *, warn=lambda: None):
+def interpret(data, settings, ledger, adapter_factory, *, warn=lambda: None,
+              save_rejection=None, diagnostic_notice=lambda message: None):
     model, response_model, pricing, input_cap, cap = settings
     key = cache_key(data, model, response_model)
     cached = ledger.lookup(key)
@@ -397,8 +523,15 @@ def interpret(data, settings, ledger, adapter_factory, *, warn=lambda: None):
         raise LedgerError('Zużycie przekroczyło rezerwację. Zapisano koszt według odpowiedzi API.')
     try:
         analysis = _proposal(payload, data)
-    except InterpretationError:
+    except ResponseValidationError as error:
         ledger.settle(request_id, cost, 'invalid_analysis', provider_id=provider_id, usage=usage, month=month)
+        if save_rejection is not None:
+            try:
+                location = save_rejection(request_id, error, payload, data)
+            except (OSError, UniverseError, ValueError):
+                diagnostic_notice('Nie udało się zapisać lokalnego pliku diagnostycznego.')
+            else:
+                diagnostic_notice(f'Zapis diagnostyczny: {location}')
         raise
     ledger.settle(request_id, cost, 'completed', provider_id=provider_id, usage=usage, analysis=analysis, month=month)
     return 'new', analysis
@@ -494,6 +627,8 @@ def main(argv=None):
     modes.add_argument('--set-key', action='store_true')
     modes.add_argument('--status', action='store_true')
     modes.add_argument('--reconcile', metavar='REQUEST_ID')
+    modes.add_argument('--revalidate', metavar='REQUEST_ID',
+                       help='Odtwórz walidację odrzuconej odpowiedzi lokalnie.')
     parser.add_argument('--cost-usd')
     parser.add_argument('--billing-month')
     parser.add_argument('--billing-reference')
@@ -510,6 +645,8 @@ def main(argv=None):
     try:
         if args.set_key:
             return _set_key()
+        if args.revalidate is not None:
+            return _revalidate(args.revalidate)
         ledger = CostLedger(_private_path(DATABASE))
         if args.status:
             _status(ledger)
@@ -552,7 +689,8 @@ def main(argv=None):
             if input('Wysłać wybrane cytaty i pamięć do OpenAI oraz zezwolić na koszt? Wpisz TAK: ').strip().upper() != 'TAK':
                 return 1
         mode, proposal = interpret(data, settings, ledger, _openai,
-                                   warn=lambda: print('Ostrzeżenie budżetu AI przy 8 USD.', flush=True))
+                                   warn=lambda: print('Ostrzeżenie budżetu AI przy 8 USD.', flush=True),
+                                   save_rejection=_save_rejection, diagnostic_notice=print)
         _save_json(_private_path(RESULT), proposal)
         print(f"Zapisano propozycję do oceny człowieka • {'cache' if mode == 'cache' else 'nowa analiza'}.")
         _status(ledger)
