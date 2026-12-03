@@ -637,3 +637,38 @@ przy kodzie 0 tryb odczytu niczego nie zatwierdza ani nie zapisuje jako
 propozycji. Wersja sprzed poprawki przechowywała informację o koszcie
 odrzuconej analizy, a nie jej treść. Tego zapisu księgi nie można użyć
 do odtworzenia treści tamtej odpowiedzi.
+
+### Etap 3.2f.2 — cytowalne sąsiedztwo i kontrakt źródeł 2
+
+Model otrzymuje główny cytat i dostępne sąsiednie fragmenty jako osobne
+`sources[].text`. Każdy tekst ma własny identyfikator. Pola `source_role`
+i `anchor_source_id` zapisują położenie względem głównego cytatu, a propozycja
+zachowuje identyfikator, adres i skrót dokumentu źródłowego. Nagłówki
+pełnią funkcję metadanych. Do cytowania liczy się dosłowny tekst spod
+konkretnego identyfikatora, bez przeszukiwania całego dokumentu.
+
+Okres sąsiedniego fragmentu wynika z jego treści lub z jednoznacznego,
+wspólnego nagłówka. Sam okres głównego cytatu nie przechodzi na sąsiada.
+Bez własnego wsparcia dla daty fragment sąsiedni może dać kontekst, ale
+nie wystarczy do potwierdzenia twierdzenia o danym okresie lub jego liczby.
+Zakres jest oznaczany oddzielnie na podstawie treści każdego fragmentu.
+Niejednoznaczność pozostaje widoczna.
+
+Kontrakt źródeł i instrukcje modelu mają wersję 2, oddzielającą nowy
+cache od wcześniejszego. Stare zapisy diagnostyczne są odtwarzane
+z ich oryginalnym wejściem i dotychczasowymi regułami. Odtworzenie
+historycznego `quote_mismatch` nadal zwraca ten błąd. Oryginalny plik
+pozostaje bez zmian.
+
+Testy i podgląd offline na Windows 10:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_source_contract test_ai_response_diagnostics test_dziki_analityk_ai
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run --show-input
+```
+
+Podgląd korzysta z istniejącego lokalnego rankingu. Pokazuje prywatny
+materiał, w tym osobne wpisy `excerpt`, `before` i `after`. Stary lub nowy
+zapis odrzucenia można odtworzyć poleceniem `--revalidate REQUEST_ID`
+opisanym powyżej.
