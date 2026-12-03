@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from document_context import cell_geometry, table_header
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -72,10 +73,14 @@ class DocumentHTML(HTMLParser):
         self.heading = None
         self.structure = {}
         self.table_headings = []
+        self.table_row = 0
+        self.table_number = 0
+        self.table_has_data = False
         self.table_level = 0
         self.cells = None
         self.cell = None
         self.row_start = None
+        self.bold = None
 
     def handle_starttag(self, tag, attrs):
         if tag in ('script', 'style', 'ix:hidden'):
@@ -85,14 +90,21 @@ class DocumentHTML(HTMLParser):
         if re.fullmatch(r'h[1-6]', tag):
             self.parts.append('\n')
             self.heading = (tag, len(self.parts))
+        if tag in ('b', 'strong') and self.table_level == 0 and self.heading is None and self.bold is None:
+            self.bold = (tag, len(self.parts), self.getpos())
         if tag == 'table':
             self.table_level += 1
             self.table_headings = []
+            self.table_row = 0
+            self.table_has_data = False
+            self.table_number += 1
         if tag == 'tr':
             self.row = ([], [])
             self.cells = []
             self.parts.append('\n')
             self.row_start = len(self.parts)
+            self.table_row += 1
+            self.row_position = self.getpos()
         if tag in ('td', 'th') and self.cells is not None:
             self.cell = (tag, dict(attrs), len(self.parts))
         if tag == 'a' and self.row is not None:
@@ -114,23 +126,44 @@ class DocumentHTML(HTMLParser):
             self.structure[start] = (len(self.parts), {'heading': int(tag[1])})
             self.heading = None
             self.parts.append('\n')
+        if self.bold and tag == self.bold[0]:
+            _, start, position = self.bold
+            text = _normalize(''.join(self.parts[start:]))
+            if text and len(text) <= 140 and not re.search(r'[%!?]', text) and re.search(
+                r'\b(?:results|outlook|guidance|quarter|months|year|segment|markets)\b', text, re.I
+            ):
+                self.structure[start] = (len(self.parts), {'bold_heading': True, 'html_position': position})
+            self.bold = None
         if self.cell and tag == self.cell[0]:
             _, attrs, start = self.cell
-            if any(attrs.get(key, '1') != '1' for key in ('rowspan', 'colspan')):
-                self.cells.append(None)
-            else:
-                self.cells.append(_normalize(''.join(self.parts[start:])))
+            self.cells.append((_normalize(''.join(self.parts[start:])), attrs))
             self.cell = None
         if tag == 'tr' and self.row is not None:
             self.rows.append(self.row)
-            if self.table_level == 1 and self.cells and all(cell is not None for cell in self.cells):
-                if (len(self.cells) > 1 and all(re.search(r'\b(?:20[0-9]{2}|quarter|months|year|TTM|FY)\b', cell, re.I)
-                                                for cell in self.cells[1:]) and not any('%' in cell for cell in self.cells)):
-                    self.table_headings = self.cells
-                elif self.table_headings and len(self.cells) == len(self.table_headings):
-                    self.structure[self.row_start] = (len(self.parts), {
-                        'label': self.cells[0], 'columns': list(zip(self.table_headings[1:], self.cells[1:])),
-                    })
+            if self.table_level == 1 and self.cells:
+                cells = cell_geometry(self.cells)
+                info = {'table': self.table_number, 'row': self.table_row, 'html_position': self.row_position}
+                if cells and table_header(cells):
+                    if self.table_has_data or self.table_headings and len(self.table_headings[-1][0]) != len(cells):
+                        self.table_headings = []
+                    self.table_headings.append((cells, self.table_row))
+                    self.table_has_data = False
+                    info['table_header'] = True
+                elif (self.table_headings and cells and len(cells) == len(self.table_headings[-1][0])
+                      and all(attrs.get('colspan', '1') == '1' for _, attrs in self.cells)):
+                    info.update(label=cells[0], columns=[
+                        (' '.join(dict.fromkeys(headers[column] for headers, _ in self.table_headings if headers[column])),
+                         cells[column]) for column in range(1, len(cells))
+                    ], column_basis=[
+                        [{'text': headers[column], 'table': self.table_number, 'row': row, 'column': column + 1}
+                         for headers, row in self.table_headings if headers[column]]
+                        for column in range(1, len(cells))
+                    ])
+                    self.table_has_data = True
+                else:
+                    self.table_headings = []
+                    info['unmapped_table'] = True
+                self.structure[self.row_start] = (len(self.parts), info)
             self.row = self.cells = self.cell = None
         if tag == 'table':
             self.table_level = max(0, self.table_level - 1)
@@ -150,21 +183,42 @@ class DocumentHTML(HTMLParser):
     def passages(self):
         headings = {}
         offset = 0
+        block = 0
+
+        def paragraph(text, **info):
+            nonlocal block
+            block += 1
+            return {'text': text, 'headings': [entry['text'] for entry in headings.values()],
+                    'heading_basis': list(headings.values()),
+                    'locator': {'block': block, **{key: info[key] for key in ('table', 'row', 'html_position')
+                                                   if key in info}}, **info}
+
         for start, (end, info) in sorted(self.structure.items()):
             if start < offset:
                 continue
-            yield from ({'text': line, 'headings': list(headings.values())}
-                        for line in ''.join(self.parts[offset:start]).splitlines() if line.strip())
+            before = ''.join(self.parts[offset:start])
             text = _normalize(''.join(self.parts[start:end]))
-            if 'heading' in info:
-                level = info['heading']
+            after = ''.join(self.parts[end:end + 2])
+            bold_line = ('bold_heading' in info and not before.rsplit('\n', 1)[-1].strip()
+                         and (not after or not after.split('\n', 1)[0].strip()))
+            if 'bold_heading' in info and not bold_line:
+                continue
+            for line in before.splitlines():
+                if line.strip():
+                    yield paragraph(line)
+            if 'heading' in info or bold_line:
+                block += 1
+                level = info.get('heading', 7)
                 headings = {key: value for key, value in headings.items() if key < level}
-                headings[level] = text
-            elif text:
-                yield {'text': text, 'headings': list(headings.values()), **info}
+                headings[level] = {'text': text, 'block': block}
+                if 'html_position' in info:
+                    headings[level]['html_position'] = info['html_position']
+            elif text and not info.get('table_header'):
+                yield paragraph(text, **info)
             offset = end
-        yield from ({'text': line, 'headings': list(headings.values())}
-                    for line in ''.join(self.parts[offset:]).splitlines() if line.strip())
+        for line in ''.join(self.parts[offset:]).splitlines():
+            if line.strip():
+                yield paragraph(line)
 
     @property
     def text(self):
@@ -486,6 +540,16 @@ def _cached_document(doc):
     return _parse_html(body['payload'])
 
 
+
+def _context_quality(documents):
+    rows = [candidate for doc in documents for candidate in doc['candidates']]
+    return {
+        'fragments': len(rows),
+        'with_period': sum(bool(row.get('period_end') or row.get('fiscal_quarter')) for row in rows),
+        'with_scope': sum(row.get('scope', 'unknown') != 'unknown' for row in rows),
+        'with_location': sum(bool(row.get('source_map', {}).get('excerpt', {}).get('locator')) for row in rows),
+    }
+
 def reprocess(listing, report, progress):
     if (not _v1(report) or report.get('listing') != _identity(listing)
             or not isinstance(report.get('documents'), list) or not report['documents']):
@@ -497,6 +561,7 @@ def reprocess(listing, report, progress):
         documents.append({**doc, 'encoding_warning': '\ufffd' in parsed.text,
                           'candidates': candidate_fragments(parsed.passages)})
     return {**report, 'documents': documents, **rank_documents(documents),
+            'context_quality': {'before': _context_quality(report['documents']), 'after': _context_quality(documents)},
             'last_run': {'mode': 'offline_reprocess', 'attempts': 0}}
 
 
@@ -686,6 +751,10 @@ def main(argv=None):
             if args.reprocess:
                 report = reprocess(listing, report, _progress)
                 _save_json(path, report)
+                for label, key in (('Przed', 'before'), ('Po', 'after')):
+                    quality = report['context_quality'][key]
+                    print(f"{label}: fragmenty {quality['fragments']}, z okresem {quality['with_period']}, "
+                          f"z zakresem {quality['with_scope']}, z położeniem {quality['with_location']}.")
                 print('Ponowna analiza offline • 0 prób HTTP.')
             if args.approve:
                 today = date.today()

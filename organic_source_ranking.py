@@ -6,6 +6,8 @@ from difflib import SequenceMatcher
 from decimal import Decimal
 import re
 
+from document_context import COMPANY as DOCUMENT_COMPANY, REGION as DOCUMENT_REGION, SEGMENT as DOCUMENT_SEGMENT, scope_at
+
 
 TERMS = {
     'organic': r'\b(?:organic\s+(?:(?:net\s+)?revenues?|sales|growth)|(?:revenues?|sales)\s+growth\s+on\s+an\s+organic\s+basis)\b',
@@ -167,6 +169,53 @@ def _features(excerpt, kinds, headings, neighbors, table_value, prior_statement)
             'ttm_comparability': 'requires_review' if ttm else None}
 
 
+
+def _period_evidence(text):
+    duration, end = _period(text)
+    label = _quarter_label(text) if duration == 'quarter' else None
+    return {'duration': duration, **({'period_end': end} if end else {}),
+            **({'fiscal_quarter': label} if label else {})}
+
+
+def _located(text, block, offset=0, *, column=None):
+    locator = {**block['locator'], 'start': offset, 'end': offset + len(text)}
+    direct = {'text': text, **locator}
+    headings = block.get('heading_basis', [])
+    label = block.get('label', '') if column is not None else ''
+    scope_origin = None
+    for basis in [({'text': label, **block['locator'], 'column': 1} if label else direct), *reversed(headings)]:
+        scope = scope_at(basis['text'])
+        if scope != 'unknown' or any(pattern.search(basis['text']) for pattern in (
+            DOCUMENT_COMPANY, DOCUMENT_REGION, DOCUMENT_SEGMENT,
+        )):
+            scope_origin = basis
+            break
+    scope = scope_at(scope_origin['text']) if scope_origin else 'unknown'
+    period, period_basis, period_source = {'duration': 'unknown'}, [], None
+    if column is not None:
+        locator.update(column=column + 2, coordinate='cell_text', start=0, end=len(text))
+        inputs = block['column_basis'][column]
+        period = _period_evidence(' '.join(dict.fromkeys(item['text'] for item in inputs)))
+        period_basis, period_source = inputs, 'column_header'
+    elif not block.get('unmapped_table'):
+        period = _period_evidence(text)
+        if period.get('period_end') or period.get('fiscal_quarter'):
+            period_basis, period_source = [direct], 'quote'
+        elif not any(regex.search(text) for regex in (DATE, QUARTER, ANNUAL, TTM, HALF, NINE, YTD)):
+            supported = [(hint, heading) for heading in headings if (
+                (hint := _period_evidence(heading['text'])).get('period_end') or hint.get('fiscal_quarter')
+            )]
+            if supported and all(hint == supported[-1][0] for hint, _ in supported):
+                period, basis = supported[-1]
+                period_basis, period_source = [basis], 'heading'
+    forecast_basis = next((basis for basis in [direct, *reversed(headings)] if FORECAST.search(basis['text'])), None)
+    if not (period.get('period_end') or period.get('fiscal_quarter')):
+        period_basis, period_source = [], None
+    return {'text': text, 'locator': locator, 'period': period, 'period_basis': period_basis,
+            'row_label': label or None, 'period_source': period_source,
+            'scope': scope, 'scope_basis': scope_origin, 'forecast': bool(forecast_basis),
+            'forecast_basis': forecast_basis}
+
 def candidate_fragments(passages):
     result = []
     seen = set()
@@ -174,6 +223,12 @@ def candidate_fragments(passages):
     for block_index, block in enumerate(blocks):
         text = ' '.join(block['text'].split())
         statements = ([text] if block.get('columns') else re.split(r'(?<=[.!?])\s+(?=[A-Z]|\d)|;\s+', text))
+        positions = []
+        cursor = 0
+        for statement in statements:
+            position = text.find(statement, cursor)
+            positions.append(position)
+            cursor = position + len(statement)
         for index, passage in enumerate(statements):
             matches = list(PATTERN.finditer(passage))
             if not matches:
@@ -183,27 +238,49 @@ def candidate_fragments(passages):
             ]
             neighbors = {key: statements[pos] for key, pos in (('before', index - 1), ('after', index + 1))
                          if 0 <= pos < len(statements) and len(statements[pos]) <= 900}
+            positions_of_neighbors = {key: (block, positions[index - 1 if key == 'before' else index + 1])
+                                      for key in neighbors}
             prior_statement = neighbors.get('before')
             for key, adjacent in (('before', block_index - 1), ('after', block_index + 1)):
                 if key not in neighbors and 0 <= adjacent < len(blocks):
                     other = blocks[adjacent]
-                    text = ' '.join(other['text'].split())
-                    if (text and len(text) <= 900 and not block.get('columns') and not other.get('columns')
+                    other_text = ' '.join(other['text'].split())
+                    if (other_text and len(other_text) <= 900 and not block.get('columns') and not other.get('columns')
                             and block.get('headings') == other.get('headings')):
-                        neighbors[key] = text
+                        neighbors[key] = other_text
+                        positions_of_neighbors[key] = (other, 0)
             for excerpt in excerpts:
                 columns = block.get('columns') or [(None, None)]
-                for heading, value in columns:
+                for column, (heading, value) in enumerate(columns):
                     headings = [*block.get('headings', ()), *([heading] if heading else [])]
-                    key = excerpt, tuple(headings), value
+                    key = excerpt, tuple(headings), value, block.get('locator', {}).get('block'), positions[index]
                     if key in seen:
                         continue
                     seen.add(key)
                     kinds = list(dict.fromkeys(match.lastgroup for match in PATTERN.finditer(excerpt)))
                     focus = f"{block['label']} {value}" if value else None
+                    features = _features(excerpt, kinds, headings, neighbors, focus, prior_statement)
+                    if block.get('locator'):
+                        cell = column if block.get('column_basis') and value else None
+                        quote = value if cell is not None else excerpt
+                        offset = positions[index] + passage.find(excerpt)
+                        located = _located(quote, block, offset, column=cell)
+                        contexts = {role: _located(neighbor, other, start)
+                                    for role, neighbor in neighbors.items()
+                                    for other, start in [positions_of_neighbors[role]]
+                                    if other.get('locator')}
+                        features['source_map'] = {'excerpt': located, **contexts}
+                        period = located['period']
+                        scope = 'segment' if located['scope'] == 'region' else located['scope']
+                        category = ('forecast' if located['forecast'] else 'segment' if scope == 'segment'
+                                    else period['duration'])
+                        features.update(period_end=period.get('period_end'), fiscal_quarter=period.get('fiscal_quarter'),
+                                        duration=period['duration'], scope=scope, category=category)
+                        if located['forecast']:
+                            features.update(content_type='forecast', ttm_candidate=None, ttm_comparability=None)
                     result.append({'kind': kinds[0], 'kinds': kinds, 'excerpt': excerpt,
-                                   'status': 'requires_review', **_features(excerpt, kinds, headings, neighbors,
-                                                                            focus, prior_statement)})
+                                   'status': 'requires_review', **features})
+
     return sorted(result, key=lambda row: -row['rank'])
 
 
@@ -221,6 +298,8 @@ def rank_documents(documents):
             source = {'document_id': doc['id'], **{key: doc[key] for key in
                       ('url', 'source', 'publication_date', 'period_end_hint')},
                       'excerpt': candidate['excerpt'], 'context': candidate['context']}
+            if 'source_map' in candidate:
+                source['source_map'] = candidate['source_map']
             signature = (candidate['excerpt'], candidate['scope'], candidate['content_type'],
                          candidate['category'], candidate['period_end'],
                          candidate['fiscal_quarter'], tuple(candidate['percentages']))
@@ -260,7 +339,7 @@ def rank_documents(documents):
             for row in group:
                 row['possible_conflict'] = True
     ranked = sorted(representative, key=lambda row: (-row['rank'], row['excerpt']))
-    return {'ranking_version': 2, 'shortlist': _shortlist(ranked), 'ranked_fragments': ranked}
+    return {'ranking_version': 3, 'shortlist': _shortlist(ranked), 'ranked_fragments': ranked}
 
 
 def _shortlist(ranked):

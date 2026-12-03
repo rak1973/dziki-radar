@@ -823,3 +823,51 @@ jakie ma okresy i zakres. Raport sprawdza to oddzielnie od błędu
 swojego kontraktu i pozostaje bez zmian. Identyfikatory typu `s65` są
 ważne tylko w obrębie jednego zapytania. Wszystkie powyższe polecenia
 działają offline.
+
+### Etap 3.2f.6 — odbudowa kontekstu dokumentów
+
+Ranking w wersji 3 zachowuje dla każdej wybranej lokalizacji mapę
+`source_map`. Zawiera dosłowny tekst, położenie w znormalizowanym bloku
+dokumentu oraz, gdy jest dostępna, pozycję HTML albo numer tabeli,
+wiersza i kolumny. Podstawa okresu i zakresu jest zapisywana osobno jako
+cytat z tekstu, nagłówka, etykiety wiersza lub nagłówków konkretnej
+kolumny. Dwa podobne cytaty mogą mieć różne podstawy i lokalizacje.
+
+W tabelach z jednoznacznym układem odczytywane są również nagłówki
+wielowierszowe z `colspan`. Każda komórka ma własne źródło i okres,
+a etykieta wiersza jest osobnym kontekstem. Złożona geometria, np.
+niewyrównane wiersze lub `rowspan`, może pozostać bez przypisania.
+Okres w prozie wynika z tekstu lub jednoznacznego nagłówka. Data
+publikacji pozostaje metadaną. Zakres całej spółki, segment i region są
+ustalane osobno. Przy niejednoznaczności pozostaje `unknown`.
+Ustalenie kontekstu nie wystawia oceny ani nie zatwierdza dowodu.
+
+Kontrakt źródeł i instrukcje AI mają wersję 6, a nowy cache jest
+oddzielony od poprzedniego. Dane o położeniu i podstawie pozostają w
+lokalnych źródłach i diagnostyce. Kontrakt zachowuje krótkie identyfikatory
+i skompaktowane cytaty. Starszy ranking nadal można odczytać. Aby
+przeliczyć jego kontekst, użyj ponownego przetwarzania. Raport pokazuje
+przed i po liczbę fragmentów oraz tych z okresem, zakresem i lokalizacją.
+Liczby dotyczą kandydatów rankingu, więc mogą się różnić od podglądu
+wybranych źródeł w dry-run.
+
+Na Windows 10 uruchom w PowerShell w folderze z aktualnym kodem:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_document_context test_organic_source_ranking test_ai_source_contract test_ai_evidence_contract test_dziki_analityk_sources
+& $python -B .\dziki_analityk_sources.py MDLZ --exchange NASDAQ --reprocess
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --trace-source s33 --diagnostic-id REQUEST_ID
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --trace-source s65 --diagnostic-id REQUEST_ID
+```
+
+Wstaw identyfikator oryginalnego zapisu diagnostycznego MDLZ. Identyfikatory
+`s33` i `s65` są ważne tylko dla tamtego wejścia. Polecenie śledzenia
+szuka dosłownego tekstu po ujednoliceniu białych znaków w cache
+dokumentów i historii pamięci. Raport pokazuje zachowane pochodzenie,
+jeżeli było w zapisie, oraz maksymalnie 20 lokalizacji pasujących do
+cytatu. W starym zapisie samo dopasowanie tekstu wskazuje kandydaturę
+miejsca pochodzenia. Kilka wyników wymaga rozstrzygnięcia przez człowieka.
+Żadne z tych poleceń nie wykonuje zapytań API ani nie zmienia oryginalnych
+dokumentów, wpisów pamięci lub plików diagnostycznych.

@@ -18,7 +18,7 @@ from ai_cost_ledger import CostLedger, LedgerError, MONTHLY_BUDGET, Pricing, STO
 from company_memory import CompanyMemory, CompanyMemoryError, validate_cik
 from dziki_analityk import AnalysisError, EVIDENCE, WEIGHTS, _v1, select_listing
 from dziki_analityk_memory import DATABASE as MEMORY_DATABASE
-from dziki_analityk_sources import _identity, _report_path
+from dziki_analityk_sources import _cached_document, _identity, _report_path
 from generate_sector_rotation import _ArgumentParser
 from organic_source_ranking import ANNUAL, COMPANY, DATE, FORECAST, HALF, NINE, QUARTER, SEGMENT, TTM, YTD, _linked_rates, _period, _quarter_label
 from paumotu_integration import WORKING
@@ -32,8 +32,8 @@ DATABASE = 'dziki_analityk_ai.sqlite3'
 CONFIG = 'dziki_analityk_ai_config.json'
 KEY = 'openai-key.dpapi'
 RESULT = 'dziki_analityk_ai_proposal.json'
-PROMPT_VERSION = 5
-SOURCE_CONTRACT_VERSION = 5
+PROMPT_VERSION = 6
+SOURCE_CONTRACT_VERSION = 6
 SCHEMA_VERSION = 3
 METRICS = ('total_revenue_growth', 'organic_growth', 'acquisition_effect', 'divestiture_effect',
            'currency_effect', 'structure', 'other')
@@ -49,7 +49,7 @@ Constant currency alone is not organic. An acquisition may still matter after tw
 For every citation use the source ID and exact contiguous text at quotes[source.quote_index].
 Use evidence=period_evidence only for establishing a financial claim. Its single period_ids entry
 must equal the claim's period_id. Sources marked context_only or multi_period_context can explain context,
-but cannot establish a financial value or period. Do not infer scope or periods from nearby excerpts.
+but cannot establish a financial value or period. Do not infer scope or periods from nearby excerpts. A table cell is quoted separately from its row label.
 Use missing with value null when exact evidence is insufficient. A missing item may cite context.
 Copy numeric literals with their units from cited quotes. Otherwise use null. Do not invent numbers.
 One observation has one period. Trend is optional. Only with 2 to 8 supported observations, list them chronologically with separate period_id,
@@ -213,6 +213,14 @@ def _local_scope(quote):
         return 'company'
     return 'unknown'
 
+
+def _located_source(located, period_id):
+    bound = located['period'] if located['period_basis'] else {}
+    scope = located['scope']
+    return {'period_id': period_id(bound), 'period_source': located['period_source'] if bound else None,
+            'scope': 'segment' if scope == 'region' else scope, 'scope_detail': scope,
+            **_fields(located, 'locator', 'period_basis', 'scope_basis', 'row_label', 'forecast', 'forecast_basis')}
+
 def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_limit=None,
                 as_of=None, reviewed_growth=None):
     validate_cik(cik)
@@ -275,14 +283,25 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
             fields['document_id'] = fields.pop('id')
             if ctx.get('headings'):
                 fields['headings'] = ctx['headings']
-            anchor = source({**fields, 'source_role': 'excerpt', 'period_id': period,
-                             'period_source': origin if period else None, 'scope': _local_scope(quote),
-                             'forecast': row.get('category') == 'forecast'
-                                         or bool(FORECAST.search(' '.join([quote, *(ctx.get('headings') or [])])))}, quote)
+            source_map = item.get('source_map')
+            if source_map:
+                located = source_map['excerpt']
+                anchor = source({**fields, **_located_source(located, period_id), 'source_role': 'excerpt'},
+                                located['text'])
+            else:
+                anchor = source({**fields, 'source_role': 'excerpt', 'period_id': period,
+                                 'period_source': origin if period else None, 'scope': _local_scope(quote),
+                                 'forecast': row.get('category') == 'forecast'
+                                             or bool(FORECAST.search(' '.join([quote, *(ctx.get('headings') or [])])))}, quote)
             reference_ids.append(anchor)
             for role in ('before', 'after'):
                 neighbor = ctx.get(role)
-                if _nonempty(neighbor):
+                if source_map:
+                    located = source_map.get(role)
+                    if located:
+                        context_ids.append(source({**fields, **_located_source(located, period_id),
+                                                   'source_role': role, 'anchor_source_id': anchor}, located['text']))
+                elif _nonempty(neighbor):
                     hint, origin = _neighbor_period(neighbor, ctx.get('headings') or ())
                     context_ids.append(source({**fields, 'source_role': role, 'anchor_source_id': anchor,
                                                'period_id': period_id(hint), 'period_source': origin,
@@ -313,7 +332,7 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
         for item in entry['sources'][:2]:
             fields = _fields(item, 'id', 'url', 'document_id', 'published_on', 'locator')
             fields['memory_source_id'] = fields.pop('id')
-            reference_ids.append(source({**fields, 'memory_status': entry['status'], 'period_ids': period_ids}, item['quote']))
+            reference_ids.append(source({**fields, 'memory_status': entry['status'], 'memory_entry_id': entry['id'], 'period_ids': period_ids}, item['quote']))
         memory.append({**_fields(entry, 'id', 'kind', 'assertion', 'status', 'summary', 'details', 'knowledge_date'),
                        'period_ids': period_ids, 'source_ids': reference_ids})
     result = {
@@ -623,7 +642,7 @@ def _request_payload(data):
     quotes, headings, documents = {}, {}, {}
     sources = []
     for item in data['sources']:
-        fields = _fields(item, 'id', 'period_source', 'scope', 'source_role', 'anchor_source_id', 'memory_status')
+        fields = _fields(item, 'id', 'period_source', 'scope', 'source_role', 'anchor_source_id', 'memory_status', 'scope_detail', 'row_label')
         links = _period_links(item)
         fields.update(period_ids=sorted(links), evidence=_evidence_role(links), scope=item.get('scope', 'unknown'))
         fields['quote_index'] = quotes.setdefault(item['text'], len(quotes))
@@ -923,7 +942,9 @@ def _save_rejection(request_id, error, payload, data):
     if version >= 2:
         replay_input['source_contract_version'] = version
         replay_input['sources'] = [
-            _fields(item, 'id', 'text', 'source_role', 'period_id', 'period_ids', 'scope', 'forecast') for item in data['sources']
+            _fields(item, 'id', 'text', 'source_role', 'period_id', 'period_ids', 'scope', 'forecast',
+                    'document_id', 'sha256', 'locator', 'period_basis', 'scope_basis', 'scope_detail',
+                    'forecast_basis', 'memory_entry_id', 'memory_source_id') for item in data['sources']
         ]
     else:
         replay_input['sources'] = [{key: item[key] for key in ('id', 'text')} for item in data['sources']]
@@ -979,7 +1000,7 @@ def _revalidate(request_id):
     replay = packet.get('replay')
     if not isinstance(replay, dict):
         raise InterpretationError('Zapis zawiera tylko opis błędu. Materiał do odtworzenia został pominięty.')
-    if replay['input'].get('source_contract_version', 1) not in (1, 2, 3, 4, SOURCE_CONTRACT_VERSION):
+    if replay['input'].get('source_contract_version', 1) not in (1, 2, 3, 4, 5, SOURCE_CONTRACT_VERSION):
         raise InterpretationError('Nieobsługiwana wersja kontraktu źródeł zapisu diagnostycznego.')
     response = _parse_response(replay['response'])
     _audit_summary(source_link_audit(replay['input']))
@@ -1133,14 +1154,18 @@ def _set_key():
     return 0
 
 
-def _load_data(args):
+def _listing_report(args):
     qualifiers = {key: value for key, value in vars(args).items()
                   if key in ('share_class', 'share_series') and value is not None}
     listing = select_listing(_read_optional(_private_path(WORKING)), args.symbol, args.exchange, **qualifiers)
     report = _read_optional(_report_path(listing))
     if not _v1(report) or report.get('listing') != _identity(listing):
         raise InterpretationError('Brak zgodnego lokalnego raportu dla tego notowania.')
-    cik = validate_cik(report.get('cik'))
+    return listing, report, validate_cik(report.get('cik'))
+
+
+def _load_data(args):
+    listing, report, cik = _listing_report(args)
     snapshot = CompanyMemory(_private_path(MEMORY_DATABASE)).snapshot(cik)
     approved = _read_optional(_private_path(EVIDENCE)) if args.criterion == 'organic_growth' else None
     reviewed = {}
@@ -1149,6 +1174,58 @@ def _load_data(args):
     return build_input(report, snapshot, cik, args.criterion, fragment_limit=args.fragments,
                        memory_limit=args.memory_entries, reviewed_growth=reviewed)
 
+
+
+def _trace_source(args):
+    _, report, cik = _listing_report(args)
+    saved = _read_optional(_diagnostic_path(args.diagnostic_id))
+    replay = saved.get('replay') if _v1(saved) and saved.get('request_id') == args.diagnostic_id else None
+    if not isinstance(replay, dict) or replay['input'].get('cik') != cik:
+        raise InterpretationError('Brak zapisu diagnostycznego z materiałem dla wybranego emitenta.')
+    matches = [item for item in replay['input']['sources'] if item['id'] == args.trace_source]
+    if len(matches) != 1:
+        raise InterpretationError('Identyfikator nie wskazuje jednego źródła w zapisanym wejściu.')
+    source = matches[0]
+    quote = ' '.join(source['text'].split())
+    if not quote:
+        raise InterpretationError('Brak treści do zlokalizowania.')
+    found = []
+    skipped = 0
+    for doc in report['documents']:
+        if source.get('document_id') and doc['id'] != source['document_id']:
+            continue
+        if source.get('sha256') and doc['sha256'] != source['sha256']:
+            continue
+        try:
+            parsed = _cached_document(doc)
+        except (OSError, AnalysisError, UniverseError):
+            skipped += 1
+            continue
+        for block in parsed.passages:
+            text = ' '.join(block['text'].split())
+            start = text.find(quote)
+            while start >= 0:
+                position = {**block['locator'], 'start': start, 'end': start + len(quote)}
+                found.append({'origin': 'document', 'document_id': doc['id'], 'sha256': doc['sha256'],
+                              'url': doc['url'], 'locator': position})
+                start = text.find(quote, start + len(quote))
+    memory = CompanyMemory(_private_path(MEMORY_DATABASE)).snapshot(cik, history=True)
+    for entry in memory['entries']:
+        for citation in entry['sources']:
+            if source.get('memory_source_id') and citation['id'] != source['memory_source_id']:
+                continue
+            if quote in ' '.join(citation['quote'].split()):
+                found.append({'origin': 'memory', 'entry_id': entry['id'], 'source_id': citation['id'],
+                              **_fields(citation, 'document_id', 'locator')})
+    # Starsze zapisy nie zachowywały pochodzenia. Równość tekstu daje wtedy
+    # kandydaturę do sprawdzenia, nawet jeśli został tylko jeden wynik.
+    print(json.dumps({'source_id': source['id'], 'saved_period_ids': sorted(_period_links(source)),
+                      'saved_scope': source.get('scope', 'unknown'),
+                      'saved_origin': _fields(source, 'document_id', 'sha256', 'locator', 'memory_entry_id',
+                                              'memory_source_id', 'period_basis', 'scope_basis'),
+                      'exact_text_matches': len(found), 'unavailable_documents': skipped,
+                      'candidate_locations': found[:20]}, ensure_ascii=False, indent=2))
+    return 0
 
 def _status(ledger):
     budget = ledger.status()
@@ -1180,10 +1257,14 @@ def main(argv=None):
     modes.add_argument('--reconcile', metavar='REQUEST_ID')
     modes.add_argument('--revalidate', metavar='REQUEST_ID',
                        help='Odtwórz walidację odrzuconej odpowiedzi lokalnie.')
+    modes.add_argument('--trace-source', metavar='SOURCE_ID', help='Odszukaj cytat z zapisu diagnostycznego.')
+    parser.add_argument('--diagnostic-id', metavar='REQUEST_ID')
     parser.add_argument('--cost-usd')
     parser.add_argument('--billing-month')
     parser.add_argument('--billing-reference')
     args = parser.parse_args(argv)
+    if bool(args.trace_source) != bool(args.diagnostic_id):
+        parser.error('Podaj razem --trace-source i --diagnostic-id.')
     if args.show_input and not args.dry_run:
         parser.error('Opcja --show-input wymaga --dry-run.')
     if not 1 <= args.fragments <= 20:
@@ -1198,6 +1279,8 @@ def main(argv=None):
             return _set_key()
         if args.revalidate is not None:
             return _revalidate(args.revalidate)
+        if args.trace_source:
+            return _trace_source(args)
         ledger = CostLedger(_private_path(DATABASE))
         if args.status:
             _status(ledger)
