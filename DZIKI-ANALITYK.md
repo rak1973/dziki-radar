@@ -672,3 +672,68 @@ Podgląd korzysta z istniejącego lokalnego rankingu. Pokazuje prywatny
 materiał, w tym osobne wpisy `excerpt`, `before` i `after`. Stary lub nowy
 zapis odrzucenia można odtworzyć poleceniem `--revalidate REQUEST_ID`
 opisanym powyżej.
+
+### Etap 3.2f.3 — horyzont i analiza wielookresowa
+
+Wersja 3 kontraktu wejścia i instrukcji oraz wersja 2 schematu odpowiedzi
+rozdzielają cache od wcześniejszych propozycji. Pole `horizon.quarters`
+zawiera osiem pozycji fiskalnych od najnowszej. Pierwsze cztery to
+`current`, następne cztery to `comparison`. Luki pozostają na właściwym
+miejscu. Pole `published` opisuje dostępny sygnał publikacji, a
+`period_ids` wskazuje cytaty zakwalifikowane do okna. Sam opublikowany
+kwartał może nie mieć użytecznych cytatów. Kalendarz korzysta z jawnych
+etykiet fiskalnych i rzeczywistych dat końca okresu z lokalnego rankingu
+i FMP. Gdy dostępne są tylko rzeczywiste daty, pozycje są dopasowywane
+względem najnowszego kwartału według odstępów kwartalnych. Brakująca data
+pozostaje pusta. Rok obrotowy nie jest wyprowadzany z roku kalendarzowego.
+
+Do modelu trafiają wybrane cytaty z tego okna i istotny kontekst.
+Wybór korzysta z pełnego rankingu i w pierwszej kolejności rezerwuje
+miejsce dla dostępnych kwartałów. FMP służy tu jako kontekst kalendarza.
+Osiem kwartałów daje okno do analiz r/r, TTM i sezonowości. Brak
+porównywalnych kwot nadal wyklucza wyliczenie TTM. Pamięć jest dobierana
+według kryterium, okresu lub związku z wybranymi źródłami. Dołączone mogą
+być starsze transakcje, gdy wspomina o nich materiał bieżący albo
+zapisany wpływ na przychody, oraz nadal obowiązujące zmiany struktury
+lub metodologii. Domyślna liczba wpisów pamięci w zapytaniu to maksymalnie
+12. Pełna historia pozostaje w SQLite.
+
+Pojedyncze twierdzenie nadal ma jeden okres. Propozycja `kind: "trend"`
+ma osobną tablicę obserwacji w kolejności chronologicznej. Każda zawiera
+`period_id`, `source_id`, dosłowny `quote`, `value` i jednostkę.
+Liczby pozostają w tablicy obserwacji, a opis trendu jest jakościowy.
+Walidator sprawdza każdą parę cytatu i okresu, wartości procentowe
+oraz kierunek sekwencji. Kategoria `scope: "unknown"` pozostaje
+nieustalona. Nawet przy arytmetycznie poprawnej sekwencji propozycja ma
+`comparability: "unverified"` i wymaga sprawdzenia przez człowieka.
+
+Osobne `verified_growth_comparisons` zawiera deterministyczne zmiany
+tempa w punktach procentowych dla sąsiadujących kwartałów. Korzysta
+wyłącznie z lokalnego, zatwierdzonego pakietu wzrostu organicznego
+tego notowania. Wymaga zgodności zakresu spółki, metody, definicji, waluty
+i traktowania korekt oraz ciągłości okresów bieżących i porównawczych.
+Podczas ręcznej weryfikacji można dodać do obserwacji
+`scope: "company"` oraz `scope_excerpt` z dosłownym cytatem
+dokumentującym zakres. Starszy wpis bez tego potwierdzenia nie wystarcza
+do wyliczenia. Moduł nie przeskakuje luki i nie zmienia punktacji.
+
+`--revalidate REQUEST_ID` pokazuje podczas jednego przebiegu pierwszy
+diagnostyczny błąd każdego niepoprawnego twierdzenia. Obsługuje również
+oryginalne zapisy ze schematu 1 i kontraktów źródeł 1 i 2. Stare
+odpowiedzi pozostają w oryginalnym formacie i nie uzyskują nowych
+obserwacji bez odpowiadających im dowodów. Odtworzenie nie zapisuje zmian.
+
+Testy i podgląd offline na Windows 10:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_horizon test_ai_source_contract test_ai_response_diagnostics test_dziki_analityk_ai
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run --show-input
+& $python -B .\dziki_analityk_ai.py --revalidate REQUEST_ID
+```
+
+W ostatnim poleceniu użyj 32-znakowego identyfikatora istniejącego zapisu.
+Jeżeli ranking i cache zawierają dane niewystarczające do powiązania
+etykiety fiskalnej z datą, wynik może obejmować mniej użytecznych okresów.
+MDLZ w regresji jest scenariuszem syntetycznym korzystającym z trzech
+podanych wartości. Prywatne raporty pozostają lokalne.

@@ -45,7 +45,7 @@ class SourceContractTests(unittest.TestCase):
         data = build()
         body = ai.request_body(data, 'demo')
         sent = json.loads(body['input'])
-        self.assertEqual(sent['source_contract_version'], 2)
+        self.assertEqual(sent['source_contract_version'], ai.SOURCE_CONTRACT_VERSION)
         self.assertEqual(set((row['id'], row['text']) for row in sent['sources']),
                          {(row['id'], row['text']) for row in data['sources']})
         self.assertEqual(len({row['id'] for row in sent['sources']}), 3)
@@ -59,8 +59,8 @@ class SourceContractTests(unittest.TestCase):
         claims = [proposed(data, role, value, scope) for role, value, scope in (
             ('before', '2.1%', 'company'), ('excerpt', '4.1%', 'segment'), ('after', '0.8%', 'segment'))]
         proposal = ai._proposal(envelope({'cik': 123, 'claims': claims}), data)
-        self.assertEqual(proposal['source_contract_version'], 2)
-        self.assertEqual(proposal['prompt_version'], 2)
+        self.assertEqual(proposal['source_contract_version'], ai.SOURCE_CONTRACT_VERSION)
+        self.assertEqual(proposal['prompt_version'], ai.PROMPT_VERSION)
         self.assertEqual({row['url'] for row in proposal['sources']}, {'https://example.org/doc'})
 
     def test_company_quote_with_emerging_market_id_still_fails(self):

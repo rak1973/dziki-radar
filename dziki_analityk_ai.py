@@ -8,18 +8,19 @@ import re
 import sqlite3
 import warnings
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from analyst_horizon import compare_verified_growth, direction, fiscal_horizon, percentage, select_memory
 from ai_cost_ledger import CostLedger, LedgerError, MONTHLY_BUDGET, Pricing, STOP, WARNING, usd_micros, valid_month
 from company_memory import CompanyMemory, CompanyMemoryError, validate_cik
-from dziki_analityk import AnalysisError, WEIGHTS, _v1, select_listing
+from dziki_analityk import AnalysisError, EVIDENCE, WEIGHTS, _v1, select_listing
 from dziki_analityk_memory import DATABASE as MEMORY_DATABASE
 from dziki_analityk_sources import _identity, _report_path
 from generate_sector_rotation import _ArgumentParser
-from organic_source_ranking import ANNUAL, COMPANY, DATE, HALF, NINE, QUARTER, SEGMENT, TTM, YTD, _period, _quarter_label
+from organic_source_ranking import ANNUAL, COMPANY, DATE, FORECAST, HALF, NINE, QUARTER, SEGMENT, TTM, YTD, _linked_rates, _period, _quarter_label
 from paumotu_integration import WORKING
 from paumotu_recovery import _read_optional
 from paumotu_universe import EXCHANGES, UniverseError, _private_path, _save_json
@@ -31,9 +32,9 @@ DATABASE = 'dziki_analityk_ai.sqlite3'
 CONFIG = 'dziki_analityk_ai_config.json'
 KEY = 'openai-key.dpapi'
 RESULT = 'dziki_analityk_ai_proposal.json'
-PROMPT_VERSION = 2
-SOURCE_CONTRACT_VERSION = 2
-SCHEMA_VERSION = 1
+PROMPT_VERSION = 3
+SOURCE_CONTRACT_VERSION = 3
+SCHEMA_VERSION = 2
 METRICS = ('total_revenue_growth', 'organic_growth', 'acquisition_effect', 'divestiture_effect',
            'currency_effect', 'structure', 'other')
 KINDS = ('reported_fact', 'interpretation', 'conflict', 'missing')
@@ -52,6 +53,11 @@ Headings are metadata only. Do not copy the scope or period of an excerpt to eit
 A neighboring source without a period cannot establish a dated claim or its numeric value.
 A numeric value is an exact literal from a cited quote, including the unit if present. Otherwise use null.
 In the statement use only numeric literals that occur in the cited quotes. Period labels belong in period_id.
+Use the four current fiscal quarters and four prior comparison quarters. Keep gaps.
+One financial observation belongs to one period. For a trend use kind=trend and list each
+observation in chronological order with its own period_id, source_id, exact quote and value.
+Trend prose contains no numerals. Use scope unknown when the sources do not establish scope.
+The direction describes the literal quoted values only. Comparability remains unverified.
 Report conflicting sources and missing evidence separately. Missing evidence has null value.
 Summarize in Polish. Every result is an unverified proposal for human review.
 Do not award points or approve/change any evidence or memory."""
@@ -82,7 +88,7 @@ def _object(**fields):
 
 STRING = {'type': 'string'}
 NULLABLE = {'type': ['string', 'null']}
-RESPONSE_SCHEMA = _object(
+LEGACY_RESPONSE_SCHEMA = _object(
     cik={'type': 'integer'},
     claims={'type': 'array', 'items': _object(
         kind={'enum': list(KINDS), 'type': 'string'}, metric={'enum': list(METRICS), 'type': 'string'},
@@ -92,6 +98,24 @@ RESPONSE_SCHEMA = _object(
         citations={'type': 'array', 'items': _object(source_id=STRING, quote=STRING)},
     )},
 )
+
+
+SINGLE_CLAIM = LEGACY_RESPONSE_SCHEMA['properties']['claims']['items']
+TREND_CLAIM = _object(
+    kind={'type': 'string', 'enum': ['trend']},
+    metric={'type': 'string', 'enum': ['organic_growth', 'total_revenue_growth']},
+    scope={'type': 'string', 'enum': list(SCOPES)},
+    duration={'type': 'string', 'enum': ['quarter', 'annual', 'ttm']},
+    direction={'type': 'string', 'enum': ['increasing', 'decreasing', 'flat', 'mixed']},
+    comparability={'type': 'string', 'enum': ['unverified']},
+    statement=STRING,
+    observations={'type': 'array', 'items': _object(
+        period_id=STRING, source_id=STRING, quote=STRING, value=STRING,
+        unit={'type': 'string', 'enum': ['percent']},
+    )},
+)
+RESPONSE_SCHEMA = _object(cik={'type': 'integer'},
+                          claims={'type': 'array', 'items': {'anyOf': [SINGLE_CLAIM, TREND_CLAIM]}})
 
 
 def _json(value):
@@ -142,19 +166,26 @@ def _local_scope(quote):
         return 'company'
     return 'unknown'
 
-def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_limit=None):
+def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_limit=None,
+                as_of=None, reviewed_growth=None):
     validate_cik(cik)
     if (not _v1(report) or type(report.get('cik')) is not int or report['cik'] != cik
             or not _v1(snapshot) or snapshot.get('cik') != cik or criterion not in WEIGHTS
             or not isinstance(report.get('shortlist'), list) or not isinstance(snapshot.get('entries'), list)):
         raise InterpretationError('Raport rankingu lub migawka pamięci nie pasują do analizy.')
-    selected = report['shortlist'][:fragment_limit]
+    as_of = as_of or date.today()
+    ranked = {_hash(row): row for row in [*report['shortlist'], *report.get('ranked_fragments', ())]}
     documents = {doc['id']: doc for doc in report['documents']}
+    candidates = {
+        doc['id']: {_hash([item.get('excerpt'), item.get('context') or {}, item.get('period_end'),
+                           item.get('fiscal_quarter'), item.get('duration')]): item
+                    for item in doc.get('candidates', ())}
+        for doc in documents.values()
+    }
     periods, extracts, refs = {}, [], {}
     memory_snapshot_hash = _hash([{k: v for k, v in entry.items() if k != 'recorded_at'}
                                   for entry in snapshot['entries']])
     entries = [entry for entry in snapshot['entries'] if entry['status'] != 'rejected']
-    recent = entries if memory_limit is None else entries[-memory_limit:] if memory_limit else []
 
     def period_id(hint):
         if not hint:
@@ -170,7 +201,7 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
         refs[key] = {'id': key, **fields, 'text': quote}
         return key
 
-    for row in selected:
+    for row in ranked.values():
         reference_ids, context_ids = [], []
         # Dwa warianty zachowują niezależne źródła i ograniczają powielanie treści.
         for item in row['sources'][:2]:
@@ -180,10 +211,9 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
                 raise InterpretationError('Fragment nie ma zgodnego dokumentu w rankingu.')
             ctx = item.get('context') or {}
             quote = item['excerpt']
-            own = next((candidate for candidate in doc.get('candidates', ())
-                        if candidate.get('excerpt') == quote and (candidate.get('context') or {}) == ctx
-                        and (candidate.get('period_end'), candidate.get('fiscal_quarter'), candidate.get('duration'))
-                        == (row.get('period_end'), row.get('fiscal_quarter'), row.get('duration'))), None)
+            own = candidates[doc['id']].get(_hash([
+                quote, ctx, row.get('period_end'), row.get('fiscal_quarter'), row.get('duration'),
+            ]))
             # Powtórzenie może pochodzić z innego okresu. Metadane wiersza zbiorczego
             # stosujemy tylko do zgodnego wariantu lub starszego raportu bez listy kandydatów.
             if own is None and not doc.get('candidates') and row.get('excerpt', quote) == quote:
@@ -194,12 +224,14 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
             local_hint = _local_period(quote)
             period = period_id(hints or local_hint)
             origin = (own or {}).get('period_source') or ('ranked_excerpt' if hints else 'fragment_text')
-            fields = _fields(doc, 'id', 'url', 'sha256', 'publication_date', 'source')
+            fields = _fields(doc, 'id', 'url', 'sha256', 'publication_date', 'source', 'form', 'period_end_hint')
             fields['document_id'] = fields.pop('id')
             if ctx.get('headings'):
                 fields['headings'] = ctx['headings']
             anchor = source({**fields, 'source_role': 'excerpt', 'period_id': period,
-                             'period_source': origin if period else None, 'scope': _local_scope(quote)}, quote)
+                             'period_source': origin if period else None, 'scope': _local_scope(quote),
+                             'forecast': row.get('category') == 'forecast'
+                                         or bool(FORECAST.search(' '.join([quote, *(ctx.get('headings') or [])])))}, quote)
             reference_ids.append(anchor)
             for role in ('before', 'after'):
                 neighbor = ctx.get(role)
@@ -207,12 +239,24 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
                     hint, origin = _neighbor_period(neighbor, ctx.get('headings') or ())
                     context_ids.append(source({**fields, 'source_role': role, 'anchor_source_id': anchor,
                                                'period_id': period_id(hint), 'period_source': origin,
-                                               'scope': _local_scope(neighbor)}, neighbor))
+                                               'scope': _local_scope(neighbor),
+                                               'forecast': bool(FORECAST.search(' '.join(
+                                                   [neighbor, *(ctx.get('headings') or [])])))}, neighbor))
         if not reference_ids:
             raise InterpretationError('Fragment rankingu nie ma cytatu źródłowego.')
         extracts.append({'source_ids': list(dict.fromkeys(reference_ids)),
                          'context_source_ids': list(dict.fromkeys(context_ids)),
                          **_fields(row, 'category', 'content_type', 'kinds', 'possible_conflict')})
+    horizon, locate = fiscal_horizon(periods, refs.values(), report.get('financial_context', ()), as_of)
+    extracts = _select_excerpts(extracts, refs, periods, locate, fragment_limit, as_of)
+    visible = {key for row in extracts for group in ('source_ids', 'context_source_ids') for key in row[group]}
+    refs = {key: item for key, item in refs.items() if key in visible}
+    active_periods = {source['period_id'] for source in refs.values() if source['period_id']}
+    periods = {key: period for key, period in periods.items() if key in active_periods}
+    for slot in horizon['quarters']:
+        slot['period_ids'] = sorted(set(slot['period_ids']) & active_periods)
+    recent = select_memory(entries, criterion, horizon, refs.values(), memory_limit)
+    verified = compare_verified_growth(reviewed_growth or {}, horizon, as_of) if criterion == 'organic_growth' else []
     memory = []
     for entry in recent:
         details = entry['details']
@@ -222,15 +266,51 @@ def build_input(report, snapshot, cik, criterion, *, fragment_limit=20, memory_l
         for item in entry['sources'][:2]:
             fields = _fields(item, 'id', 'url', 'document_id', 'published_on', 'locator')
             fields['memory_source_id'] = fields.pop('id')
-            reference_ids.append(source({**fields, 'memory_status': entry['status']}, item['quote']))
+            reference_ids.append(source({**fields, 'memory_status': entry['status'], 'period_ids': period_ids}, item['quote']))
         memory.append({**_fields(entry, 'id', 'kind', 'assertion', 'status', 'summary', 'details', 'knowledge_date'),
                        'period_ids': period_ids, 'source_ids': reference_ids})
     return {'source_contract_version': SOURCE_CONTRACT_VERSION,
             'cik': cik, 'criterion': criterion, 'periods': periods, 'sources': list(refs.values()),
             'fragments': extracts, 'memory': memory, 'memory_hash': memory_snapshot_hash,
-            'omitted': {'fragments': len(report['shortlist']) - len(selected),
+            'horizon': horizon, 'verified_growth_comparisons': verified,
+            'omitted': {'fragments': len(ranked) - len(extracts),
                         'memory': len(entries) - len(recent)}}
 
+
+
+def _select_excerpts(extracts, refs, periods, locate, limit, as_of):
+    eligible, coverage = [], {}
+    for row in extracts:
+        anchors, neighbors, offsets = [], [], set()
+        for group, target in (('source_ids', anchors), ('context_source_ids', neighbors)):
+            for key in row[group]:
+                source = refs[key]
+                try:
+                    published = date.fromisoformat(source.get('publication_date'))
+                except (TypeError, ValueError):
+                    continue
+                if published > as_of:
+                    continue
+                hint = periods.get(source['period_id'], {})
+                if hint.get('period_end') and date.fromisoformat(hint['period_end']) > published:
+                    continue
+                offset = locate(hint)
+                if offset is not None:
+                    target.append(key)
+                    if hint.get('duration') == 'quarter' and not source['forecast']:
+                        offsets.add(offset)
+                elif not hint and (group == 'context_source_ids' or row.get('content_type') in (
+                    'methodology', 'reconciliation',
+                )):
+                    target.append(key)
+        if not anchors and not any(refs[key]['period_id'] for key in neighbors):
+            continue
+        index = len(eligible)
+        eligible.append({**row, 'source_ids': anchors, 'context_source_ids': neighbors})
+        for offset in offsets:
+            coverage.setdefault(offset, index)
+    indexes = list(dict.fromkeys([coverage[offset] for offset in sorted(coverage)] + list(range(len(eligible)))))
+    return [eligible[index] for index in indexes[:limit]]
 
 def cache_key(data, model, response_model=None):
     return _hash({'input': data, 'model': [model, response_model or model], 'prompt_version': PROMPT_VERSION,
@@ -239,6 +319,8 @@ def cache_key(data, model, response_model=None):
 
 
 def _validate_shape(schema, value, field='response', *, claim=None):
+    if not schema:
+        return
     kinds = schema['type']
     if isinstance(kinds, str):
         kinds = [kinds]
@@ -298,16 +380,18 @@ def _validate_claim(item, number, data, sources, associations, signatures):
         fail('period_mismatch', 'period_id', 'Cytaty wskazują inny okres.')
 
     numeric_refs = refs
-    if data.get('source_contract_version', 1) == SOURCE_CONTRACT_VERSION and kind != 'missing':
+    if data.get('source_contract_version', 1) >= 2 and kind != 'missing':
         neighbors = {key for key, _ in refs if sources[key].get('source_role') in ('before', 'after')}
-        if neighbors and period not in linked_periods:
-            fail('unresolved_source_period', 'period_id', 'Sąsiedni cytat nie potwierdza okresu twierdzenia.')
+        if period not in linked_periods and (neighbors or strict):
+            fail('unresolved_source_period', 'period_id', 'Cytaty nie potwierdzają okresu twierdzenia.')
+        strict = data.get('source_contract_version', 1) >= 3
         numeric_refs = {(key, quote) for key, quote in refs
-                        if key not in neighbors or period in associations.get(key, ())}
+                        if (not strict and key not in neighbors) or period in associations.get(key, ())}
         scope = item['scope']
         if scope != 'unknown':
             scoped = {(key, quote) for key, quote in numeric_refs
-                      if sources[key].get('scope', 'unknown') in (scope, 'unknown')}
+                      if sources[key].get('scope', 'unknown') == scope
+                      or (not strict or scope != 'company') and sources[key].get('scope', 'unknown') == 'unknown'}
             if numeric_refs and not scoped:
                 fail('scope_mismatch', 'scope', 'Zakres cytatów nie odpowiada zakresowi twierdzenia.')
             numeric_refs = scoped
@@ -328,14 +412,74 @@ def _validate_claim(item, number, data, sources, associations, signatures):
     signatures.add(signature)
 
 
-def validate_response(response, data):
-    _validate_shape(RESPONSE_SCHEMA, response)
+def _trend(item, number, data, sources):
+    def fail(code, field, reason):
+        raise ResponseValidationError(code, f'response.claims[{number - 1}].{field}', reason, claim=number)
+
+    if not _nonempty(item['statement']) or len(item['statement']) > 2000 or re.search(r'[0-9]', item['statement']):
+        fail('trend_statement', 'statement', 'Liczby trendu należą do osobnych obserwacji.')
+    if not 2 <= len(item['observations']) <= 8:
+        fail('json_schema', 'observations', 'Trend wymaga od 2 do 8 obserwacji.')
+    values, orders, seen = [], [], set()
+    slots = {key: slot['offset'] for slot in data['horizon']['quarters'] for key in slot['period_ids']}
+    for index, obs in enumerate(item['observations']):
+        field = f'observations[{index}]'
+        source = sources.get(obs['source_id'])
+        if source is None:
+            fail('unknown_source', field + '.source_id', 'Identyfikatora nie ma w przekazanych źródłach.')
+        if len(obs['quote'].strip()) < 4 or obs['quote'] not in source['text']:
+            fail('quote_mismatch', field + '.quote', 'Cytat nie odpowiada przekazanemu źródłu.')
+        key = obs['period_id']
+        period = data['periods'].get(key)
+        if not period or period.get('duration') != item['duration'] or source.get('period_id') != key:
+            fail('period_mismatch', field + '.period_id', 'Okres nie odpowiada okresowi konkretnego cytatu.')
+        if source.get('forecast'):
+            fail('trend_forecast', field + '.source_id', 'Trend historyczny wymaga danych historycznych.')
+        if item['scope'] != 'unknown' and source.get('scope') != item['scope']:
+            fail('scope_mismatch', field + '.source_id', 'Źródło nie potwierdza deklarowanego zakresu.')
+        value = percentage(obs['value'])
+        if value is None or not re.search(r'(?<![\w.,+−-])' + re.escape(obs['value']), obs['quote']):
+            fail('unsupported_number', field + '.value', 'Wartość procentowa musi wystąpić dosłownie w cytacie.')
+        # Dla tempa organicznego nie wystarcza cytowanie procentu z innej miary.
+        if item['metric'] == 'organic_growth' and not any(
+            percentage(rate + '%') == value for rate in _linked_rates(obs['quote'])
+        ):
+            fail('metric_mismatch', field + '.quote', 'Cytat nie wskazuje miary organicznej.')
+        if item['metric'] == 'total_revenue_growth' and (
+            re.search(r'\borganic\b', obs['quote'], re.I)
+            or not re.search(r'\b(?:revenue|revenues|sales)\b', obs['quote'], re.I)
+        ):
+            fail('metric_mismatch', field + '.quote', 'Cytat nie wskazuje łącznych przychodów.')
+        if key not in slots:
+            fail('period_mismatch', field + '.period_id', 'Obserwacja znajduje się poza horyzontem.')
+        order = 7 - slots[key]
+        if key in seen or order in orders:
+            fail('duplicate_period', field + '.period_id', 'Trend ma więcej niż jedną obserwację tego okresu.')
+        seen.add(key)
+        orders.append(order)
+        values.append(value)
+    if orders != sorted(orders):
+        fail('period_order', 'observations', 'Obserwacje muszą być ułożone od najstarszej.')
+    if direction(values) != item['direction']:
+        fail('trend_direction', 'direction', 'Kierunek nie odpowiada wartościom w cytatach.')
+
+
+def _response_errors(response, data):
+    try:
+        _validate_shape(_object(cik={'type': 'integer'}, claims={'type': 'array', 'items': {}}), response)
+    except ResponseValidationError as error:
+        return [error]
     if response['cik'] != data['cik']:
-        raise ResponseValidationError('issuer_mismatch', 'response.cik', 'Model zwrócił innego emitenta.')
+        return [ResponseValidationError('issuer_mismatch', 'response.cik', 'Model zwrócił innego emitenta.')]
     sources = {item['id']: item for item in data['sources']}
     associations = {}
-    if data.get('source_contract_version', 1) == SOURCE_CONTRACT_VERSION:
-        associations = {key: {item['period_id']} for key, item in sources.items() if item.get('period_id')}
+    version = data.get('source_contract_version', 1)
+    if version >= 2:
+        for key, item in sources.items():
+            if item.get('period_id'):
+                associations[key] = {item['period_id']}
+            elif version >= 3 and item.get('period_ids'):
+                associations[key] = set(item['period_ids'])
     else:
         for item in data['fragments']:
             for key in item['source_ids']:
@@ -344,10 +488,31 @@ def validate_response(response, data):
     signatures = set()
     claims = response['claims']
     if not 1 <= len(claims) <= 64:
-        raise ResponseValidationError('json_schema', 'response.claims',
-                                      'Odpowiedź wymaga od 1 do 64 twierdzeń lub braków danych.')
+        return [ResponseValidationError('json_schema', 'response.claims',
+                                        'Odpowiedź wymaga od 1 do 64 twierdzeń lub braków danych.')]
+    errors = []
     for number, item in enumerate(claims, 1):
-        _validate_claim(item, number, data, sources, associations, signatures)
+        field = f'response.claims[{number - 1}]'
+        is_trend = version >= 3 and isinstance(item, dict) and item.get('kind') == 'trend'
+        try:
+            _validate_shape(TREND_CLAIM if is_trend else SINGLE_CLAIM, item, field, claim=number)
+            if is_trend:
+                _trend(item, number, data, sources)
+                signature = _json(item)
+                if signature in signatures:
+                    raise ResponseValidationError('duplicate_claim', field, 'Powtórzony trend.', claim=number)
+                signatures.add(signature)
+            else:
+                _validate_claim(item, number, data, sources, associations, signatures)
+        except ResponseValidationError as error:
+            errors.append(error)
+    return errors
+
+
+def validate_response(response, data):
+    errors = _response_errors(response, data)
+    if errors:
+        raise errors[0]
     return response
 
 
@@ -461,7 +626,7 @@ def _response_text(payload):
     return field + '.text', part['text']
 
 
-def _proposal(payload, data):
+def _parse_response(payload):
     field, text = _response_text(payload)
     try:
         response = json.loads(text)
@@ -470,12 +635,19 @@ def _proposal(payload, data):
                                       f'Nieprawidłowy JSON w wierszu {error.lineno}, kolumnie {error.colno}.') from None
     except (ValueError, RecursionError):
         raise ResponseValidationError('json_syntax', field, 'Nie udało się odczytać JSON.') from None
-    response = validate_response(response, data)
-    ids = {ref['source_id'] for claim in response['claims'] for ref in claim['citations']}
+    return response
+
+
+def _proposal(payload, data):
+    response = validate_response(_parse_response(payload), data)
+    ids = {ref['source_id'] for claim in response['claims']
+           for ref in claim.get('citations', claim.get('observations', ()))}
     return {'schema_version': SCHEMA_VERSION, 'prompt_version': PROMPT_VERSION,
             'source_contract_version': data.get('source_contract_version', 1), 'status': 'requires_review',
             'model': payload['model'], 'criterion': data['criterion'], 'response': response,
-            'periods': data['periods'], 'sources': [source for source in data['sources'] if source['id'] in ids]}
+            'periods': data['periods'], 'horizon': data.get('horizon'),
+            'verified_growth_comparisons': data.get('verified_growth_comparisons', []),
+            'sources': [source for source in data['sources'] if source['id'] in ids]}
 
 
 def _diagnostic_path(request_id):
@@ -515,15 +687,17 @@ def _save_rejection(request_id, error, payload, data):
     replay = {'response': _diagnostic_payload(payload),
               'input': {'cik': data['cik'], 'criterion': data['criterion'], 'periods': data['periods']}}
     replay_input = replay['input']
-    if version == SOURCE_CONTRACT_VERSION:
+    if version >= 2:
         replay_input['source_contract_version'] = version
         replay_input['sources'] = [
-            _fields(item, 'id', 'text', 'source_role', 'period_id', 'scope') for item in data['sources']
+            _fields(item, 'id', 'text', 'source_role', 'period_id', 'period_ids', 'scope', 'forecast') for item in data['sources']
         ]
     else:
         replay_input['sources'] = [{key: item[key] for key in ('id', 'text')} for item in data['sources']]
         replay_input['fragments'] = [{key: item[key] for key in ('period_id', 'source_ids')}
                                      for item in data['fragments']]
+    if version >= 3:
+        replay_input['horizon'] = data['horizon']
     serialized = _expand_unicode(_json(replay))
     contains_credentials = re.search(
         r'(?i)\b(?:authorization|x-api-key)\b|\bBearer\s+\S+|\bsk-[a-z0-9_-]+', serialized
@@ -538,14 +712,19 @@ def _save_rejection(request_id, error, payload, data):
 def _revalidate(request_id):
     packet = _read_optional(_diagnostic_path(request_id))
     if (not _v1(packet) or packet.get('request_id') != request_id
-            or packet.get('validator_schema_version') != SCHEMA_VERSION):
+            or packet.get('validator_schema_version') not in (1, SCHEMA_VERSION)):
         raise InterpretationError('Brak zgodnego lokalnego zapisu diagnostycznego dla tego wywołania.')
     replay = packet.get('replay')
     if not isinstance(replay, dict):
         raise InterpretationError('Zapis zawiera tylko opis błędu. Materiał do odtworzenia został pominięty.')
-    if replay['input'].get('source_contract_version', 1) not in (1, SOURCE_CONTRACT_VERSION):
+    if replay['input'].get('source_contract_version', 1) not in (1, 2, SOURCE_CONTRACT_VERSION):
         raise InterpretationError('Nieobsługiwana wersja kontraktu źródeł zapisu diagnostycznego.')
-    _proposal(replay['response'], replay['input'])
+    errors = _response_errors(_parse_response(replay['response']), replay['input'])
+    if errors:
+        for error in errors:
+            print(error)
+        print(f'Liczba błędnych twierdzeń lub błędów odpowiedzi: {len(errors)}.')
+        return 1
     print('Walidacja offline zakończyła się prawidłowo. Wyniku nie zapisano jako propozycji.')
     return 0
 
@@ -684,8 +863,12 @@ def _load_data(args):
         raise InterpretationError('Brak zgodnego lokalnego raportu dla tego notowania.')
     cik = validate_cik(report.get('cik'))
     snapshot = CompanyMemory(_private_path(MEMORY_DATABASE)).snapshot(cik)
+    approved = _read_optional(_private_path(EVIDENCE)) if args.criterion == 'organic_growth' else None
+    reviewed = {}
+    if _v1(approved) and approved.get('listing') == _identity(listing):
+        reviewed = approved.get('components', {}).get('organic_growth', {}).get('organic_growth_v1') or {}
     return build_input(report, snapshot, cik, args.criterion, fragment_limit=args.fragments,
-                       memory_limit=args.memory_entries)
+                       memory_limit=args.memory_entries, reviewed_growth=reviewed)
 
 
 def _status(ledger):

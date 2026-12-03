@@ -300,7 +300,7 @@ class Collection:
                     self.halted.add('FMP')
                     continue
                 context = [
-                    {**{k: row[k] for k in ('date', 'period', 'reportedCurrency', 'revenue') if k in row},
+                    {**{k: row[k] for k in ('date', 'period', 'fiscalYear', 'reportedCurrency', 'revenue') if k in row},
                      'source': 'FMP Stable income-statement', 'url': 'https://financialmodelingprep.com/stable/income-statement',
                      'publication_date': _optional_date(row.get('filingDate') or row.get('fillingDate')),
                      'retrieved_date': self.now.date().isoformat(),
@@ -541,6 +541,12 @@ def _verified_observation(candidate, documents, as_of):
                          'adjustments': adjustments},
                   verification={'status': 'user_verified', 'document_sha256': doc['sha256'],
                                 'document_url': doc['url'], 'excerpt': excerpt})
+    if candidate.get('scope') is not None:
+        if candidate['scope'] not in ('company', 'segment', 'unknown'):
+            raise AnalysisError('Nieprawidłowy zakres weryfikowanej obserwacji.')
+        result['scope'] = candidate['scope']
+        if candidate['scope'] != 'unknown':
+            result['verification']['scope_excerpt'] = fragment(candidate.get('scope_excerpt'))
     return result
 
 
@@ -570,6 +576,7 @@ def build_verified(listing, report, review, as_of):
         def signature(item):
             return {key: item.get(key) for key in ('method', 'current', 'previous', 'percent')} | {
                 'definition': item['basis']['definition'], 'currency': item['basis']['currency'],
+                'scope': item.get('scope'),
             }
 
         if any(signature(item) != signature(group[0]) for item in group[1:]):

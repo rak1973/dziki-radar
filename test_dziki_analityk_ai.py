@@ -17,7 +17,7 @@ from paumotu_universe import _save_json
 from test_dziki_analityk import CATALOGUE, ROW
 
 
-QUOTE = 'Organic net revenue grew 8% in the third quarter of 2026.'
+QUOTE = 'Total company organic net revenue grew 8% in the third quarter of 2026.'
 RATES = {'input': '2', 'cached_input': '0.5', 'output': '4', 'write_30m': '3', 'write_12h': '5'}
 PRICING = Pricing('synthetic-rates', RATES)
 SETTINGS = 'demo', 'demo', PRICING, 1000, 1000
@@ -156,7 +156,8 @@ class InterpretationTests(unittest.TestCase):
         self.assertNotEqual(ai.cache_key(self.data, 'demo'),
                             ai.cache_key(ai.build_input(other, SNAPSHOT, 123, 'organic_growth'), 'demo'))
         snapshot = SNAPSHOT | {'entries': [{'id': 'history', 'status': 'pending', 'assertion': 'candidate',
-                                           'kind': 'acquisition', 'details': {'closed_on': None},
+                                           'kind': 'acquisition', 'subject': 'Synthetic', 'knowledge_date': '2026-11-15',
+                                           'details': {'closed_on': None},
                                            'sources': []}]}
         with_memory = ai.build_input(REPORT, snapshot, 123, 'organic_growth')
         self.assertEqual(with_memory['memory'][0]['status'], 'pending')
