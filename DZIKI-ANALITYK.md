@@ -737,3 +737,42 @@ Jeżeli ranking i cache zawierają dane niewystarczające do powiązania
 etykiety fiskalnej z datą, wynik może obejmować mniej użytecznych okresów.
 MDLZ w regresji jest scenariuszem syntetycznym korzystającym z trzech
 podanych wartości. Prywatne raporty pozostają lokalne.
+
+### Etap 3.2f.4 — rozmiar wejścia i diagnostyka licznika
+
+Podgląd `--dry-run` wypisuje krótki podział wejścia na instrukcje, schemat
+odpowiedzi, cytaty, metadane, okresy i pamięć przedsiębiorstwa. Wszystkie
+cytaty, również z pamięci, są w jednej grupie. Wielkości w bajtach UTF-8
+opisują logiczne części wejścia. Przelicznik około czterech bajtów na
+token jest lokalną heurystyką, zależną od treści i modelu. Rzeczywista
+liczba jest dostępna po pomiarze przez licznik OpenAI. Podgląd nie wysyła
+treści. Opcja `--show-input` pozwala osobno wyświetlić przygotowany materiał.
+
+Przy uruchomieniu live licznik podaje rzeczywistą liczbę tokenów, limit i
+nadwyżkę. Brak poprawnej odpowiedzi licznika lub nieprawidłowa liczba mają
+osobne komunikaty. Przy przekroczeniu program zatrzymuje się przed
+rezerwacją i płatnym żądaniem. Raport pokazuje także lokalny podział
+rozmiarów. Program nie podnosi limitów, nie przycina dowodów po pomiarze
+i nie ponawia płatnego wywołania. Gdy wybrane, istotne źródła się nie
+mieszczą, można ocenić materiał offline przed następną decyzją.
+
+Kontrakt źródeł i instrukcje mają wersję 4. Cytaty i nagłówki występują
+raz w osobnych tablicach. Każde źródło ma własny krótki identyfikator
+obowiązujący w danej analizie i odsyła do dosłownego tekstu przez
+`quote_index`. Okresy także mają krótkie identyfikatory. Adresy, pełne
+identyfikatory i skróty dokumentów pozostają w zapisie lokalnym. Dane
+o okresie, zakresie, położeniu fragmentu oraz metodologii pozostają
+dostępne. W obrębie każdego z ośmiu okresów pierwszeństwo dostają
+cytaty dotyczące całego przedsiębiorstwa, jeśli są dostępne. Wersja 4
+ma własny cache, a starsze zapisy diagnostyczne pozostają odczytywalne.
+
+Windows 10, testy i podgląd offline:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_ai_input_tokens test_ai_horizon test_ai_source_contract test_ai_response_diagnostics test_dziki_analityk_ai
+& $python -B .\dziki_analityk_ai.py MDLZ --exchange NASDAQ --dry-run
+```
+
+Podgląd korzysta z istniejącego lokalnego rankingu MDLZ. Sprawdza rozmiar
+nowego formatu bez klucza API i bez zapisywania rezerwacji.

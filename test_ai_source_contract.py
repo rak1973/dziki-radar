@@ -46,14 +46,14 @@ class SourceContractTests(unittest.TestCase):
         body = ai.request_body(data, 'demo')
         sent = json.loads(body['input'])
         self.assertEqual(sent['source_contract_version'], ai.SOURCE_CONTRACT_VERSION)
-        self.assertEqual(set((row['id'], row['text']) for row in sent['sources']),
+        self.assertEqual(set((row['id'], sent['quotes'][row['quote_index']]) for row in sent['sources']),
                          {(row['id'], row['text']) for row in data['sources']})
         self.assertEqual(len({row['id'] for row in sent['sources']}), 3)
         by_role = {item['source_role']: item for item in sent['sources']}
         for role in ('before', 'after'):
             self.assertEqual(by_role[role]['anchor_source_id'], by_role['excerpt']['id'])
             self.assertEqual(by_role[role]['period_source'], 'shared_heading')
-        self.assertEqual({row['document_id'] for row in sent['sources']}, {'doc'})
+        self.assertEqual({row['document'] for row in sent['sources']}, {0})
         self.assertNotIn('context', by_role['excerpt'])
         self.assertNotIn('url', by_role['before'])
         claims = [proposed(data, role, value, scope) for role, value, scope in (
