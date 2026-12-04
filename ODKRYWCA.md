@@ -80,3 +80,61 @@ Format wyniku ma `document_type: "odkrywca_issuer_registry"` i
 `schema_version: 1`. Zawiera pochodzenie katalogu, podsumowanie,
 `issuers` z dowodami dla każdego notowania i `review_queue` z oryginalnymi
 rekordami i przyczynami weryfikacji. Etap nie dodaje kryteriów przesiewu.
+
+## Etap 2.8 — katalog użytkowy
+
+Katalog wyznacza obszar poszukiwań Odkrywcy. Kategorie to **NASDAQ**,
+**NYSE**, **NYSE American** i **Światowe wyjątki**. Kolejność na listach
+jest alfabetyczna. W obrębie kategorii emitent ma jedną grupę, która
+zachowuje wszystkie należące do niej notowania. Jeśli ten sam emitent
+ma notowania w kilku kategoriach, zachowuje w nich wspólny identyfikator.
+Liczniki kategorii nie służą do wyliczania liczby unikatowych emitentów
+przez sumowanie. Nierozstrzygnięte pozycje są widoczne i mają filtr
+`--review`. Podsumowanie pokazuje stan pokrycia katalogu bazowego.
+
+### Odbiór offline na Windows 10
+
+W folderze z kodem otwórz PowerShell i uruchom:
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
+& $python -B -m unittest -v test_odkrywca_catalogue test_odkrywca_identity
+& $python -B .\odkrywca_catalogue.py
+& $python -B .\odkrywca_catalogue.py list NASDAQ --page 2
+& $python -B .\odkrywca_catalogue.py list NYSE --search "fragment nazwy"
+& $python -B .\odkrywca_catalogue.py list AMEX --review
+& $python -B .\odkrywca_catalogue.py list WORLD
+```
+
+Domyślnie strona obejmuje 20 grup lub nierozstrzygniętych pozycji.
+`--page-size` pozwala wybrać od 1 do 100. Jeśli katalog został odświeżony
+po zbudowaniu rejestru, uruchom ponownie etap 2.7 z `--apply`, aby
+odczytać zgodną parę migawek.
+
+### Światowe wyjątki
+
+Przykład ręcznego dodania Quantum eMotion do kategorii **Światowe wyjątki**:
+
+```powershell
+& $python -B .\odkrywca_catalogue.py add --ticker QNC --exchange TSXV --name 'Quantum eMotion'
+& $python -B .\odkrywca_catalogue.py list WORLD --search QNC
+& $python -B .\odkrywca_catalogue.py edit ID_WPISU --name 'Quantum eMotion Corp.'
+& $python -B .\odkrywca_catalogue.py remove ID_WPISU
+```
+
+Użyj identyfikatora wypisanego po dodaniu lub przy przeglądaniu listy.
+Usunięcie wymaga wpisania `TAK`. Przykład QNC nie dodaje rekordu
+automatycznie i nie potwierdza aktualności notowania u dostawcy danych.
+
+Opcjonalne `--issuer` z `--basis` zapisuje ręcznie zweryfikowany CIK,
+LEI lub lokalny identyfikator z etapu 2.7 oraz podstawę powiązania.
+Jeżeli identyfikator występuje jako alias w rejestrze, wyjątek dołącza
+do tego samego emitenta. Bez identyfikatora QNC i inne wyjątki pozostają
+w kolejce weryfikacyjnej. Zmiana symbolu lub giełdy powiązanego wpisu
+wymaga ponownego podania identyfikatora i podstawy. `edit --clear-issuer`
+usuwa powiązanie i kieruje wpis do kolejki.
+
+Wyjątki trafiają do `%LOCALAPPDATA%\DzikiRadar\dane\odkrywca_world_exceptions.json`.
+Każda zmiana jest zapisywana atomowo, z kopią poprzedniej wersji w
+`odkrywca_world_exceptions.previous.json`. Katalog notowań i rejestr
+emitentów są używane tylko do odczytu.
