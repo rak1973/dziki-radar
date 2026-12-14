@@ -26,6 +26,7 @@ APP = Path(__file__).resolve().parent
 ASSETS = {
     'index.html', 'sector-rotation.html', 'sector-rotation.css', 'sector-rotation.js',
     'rotation-model.js', 'radar_data.json', 'analizy.json',
+    'odkrywca.html', 'odkrywca.css', 'odkrywca.js',
 }
 MIME = {'.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
         '.js': 'text/javascript; charset=utf-8', '.json': 'application/json'}
@@ -163,6 +164,7 @@ class _Viewer(HTTPServer):
         self.authority = f'127.0.0.1:{self.server_port}'
         self.origin = 'http://' + self.authority
         self.timeout = 1
+        self.last_activity = time.monotonic()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -185,6 +187,19 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == '/private-snapshot':
             self._snapshot()
             return
+        if self.path == '/odkrywca/classifications':
+            if self.headers.get_all('X-Dziki-Request') != ['Odkrywca']:
+                self._reply(403)
+                return
+            from odkrywca_online import saved_classifications
+
+            try:
+                labels = saved_classifications()
+            except (OSError, ValueError, TypeError, KeyError):
+                self._reply(404)
+                return
+            self._reply(200, json.dumps(labels, ensure_ascii=False).encode('utf-8'), 'application/json')
+            return
         name = self.path.removeprefix('/')
         if name not in ASSETS or not self.path.startswith('/'):
             self._reply(404)
@@ -195,7 +210,40 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(404)
             return
         self._reply(200, body, MIME[Path(name).suffix],
-                    content_security=CSP if name == 'sector-rotation.html' else None)
+                    content_security=CSP if name in ('sector-rotation.html', 'odkrywca.html') else None)
+
+    def do_POST(self):
+        if (self.headers.get_all('Host') != [self.server.authority]
+                or self.headers.get_all('Origin') != [self.server.origin]):
+            self._reply(403)
+            return
+        if self.path != '/odkrywca/online':
+            self._reply(404)
+            return
+        if self.headers.get_all('Content-Type') != ['application/json']:
+            self._reply(415)
+            return
+        lengths = self.headers.get_all('Content-Length', [])
+        if (len(lengths) != 1 or len(lengths[0]) > 4 or not lengths[0].isascii()
+                or not lengths[0].isdecimal() or not 1 <= int(lengths[0]) <= 2048):
+            self._reply(400)
+            return
+        from odkrywca_online import run_online
+        from paumotu_universe import UniverseError
+
+        try:
+            options = json.loads(self.rfile.read(int(lengths[0])))
+        except (ValueError, OSError):
+            self._reply(400)
+            return
+        try:
+            result = run_online(options)
+            status = 200
+        except UniverseError as error:
+            result, status = {'error': str(error)}, 422
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            result, status = {'error': 'Nie udało się odświeżyć danych. Sprawdź dane lokalne i dostęp do źródeł.'}, 500
+        self._reply(status, json.dumps(result, ensure_ascii=False).encode('utf-8'), 'application/json')
 
     def _snapshot(self):
         origin = self.headers.get('Origin')
@@ -224,6 +272,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, body, 'application/json')
 
     def _reply(self, status, body=b'', mime='text/plain', *, content_security=None):
+        self.server.last_activity = time.monotonic()
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(body)))
@@ -243,8 +292,7 @@ def _open_view(data):
         url = f'{server.origin}/sector-rotation.html#local={server.token}'
         if not webbrowser.open(url):
             raise LocalError("Nie udało się otworzyć domyślnej przeglądarki.")
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
+        while time.monotonic() - server.last_activity < 120:
             server.handle_request()
 
 

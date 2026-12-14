@@ -230,8 +230,10 @@ def _competing(identifiers):
     return len({key.split(':')[0] for key in identifiers}) != len(identifiers)
 
 
-def _plan():
-    return build_registry(_read_optional(_private_path(WORKING)),
+def _plan(working=None):
+    if working is None:
+        working = _read_optional(_private_path(WORKING))
+    return build_registry(working,
                           _read_optional(_private_path(f'da-source-{_digest(SEC_MAP)}.json')),
                           _read_optional(_private_path(REVIEW)), report_for=_cached_report)
 

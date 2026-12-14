@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Odkrywca · Dziki Radar</title>
+  <link rel="stylesheet" href="odkrywca.css">
+  <script src="odkrywca.js" defer></script>
+</head>
+<body>
+  <main>
+    <a href="index.html">← Dziki Radar</a>
+    <h1>Odkrywca</h1>
+    <form class="panel" id="online">
+      <h2>Odśwież i przesiej</h2>
+      <label for="field">Filtr</label>
+      <select id="field"><option value="industry">Branża</option><option value="sector">Sektor</option></select>
+      <label for="label">Etykieta katalogu</label>
+      <input id="label" value="Biotechnology" maxlength="160" list="labels" required>
+      <datalist id="labels"></datalist>
+      <label for="limit">Limit prób HTTP na to uruchomienie</label>
+      <input id="limit" type="number" min="1" max="10000" required aria-describedby="limit-hint">
+      <p id="limit-hint">Limit obejmuje pobranie katalogu i sprawdzenie sprawozdań. Przy częściowym wyniku zobaczysz, których spółek jeszcze nie sprawdzono.</p>
+      <button type="submit">Odśwież i przesiej</button>
+      <p id="online-status" role="status"></p>
+    </form>
+    <div class="panel">
+      <label for="report">Otwórz zapisany raport Odkrywcy</label>
+      <input id="report" type="file" accept=".json,application/json" aria-describedby="hint">
+      <p id="hint">Wybierz plik <code>odkrywca_screening-….json</code> z folderu <code>%LOCALAPPDATA%\DzikiRadar\dane</code>.</p>
+      <p id="status" role="status"></p>
+    </div>
+    <section id="results" hidden aria-labelledby="results-title">
+      <h2 id="results-title">Kandydaci</h2>
+      <p id="summary"></p>
+      <button id="save-report" type="button" hidden>Pobierz raport JSON</button>
+      <label for="search">Szukaj po nazwie lub symbolu</label>
+      <input id="search" type="search" placeholder="np. TXG" autocomplete="off">
+      <p id="count" role="status"></p>
+      <div id="companies"></div>
+      <details id="unranked" hidden><summary id="unranked-title"></summary><ul id="unranked-list"></ul></details>
+      <button id="more" type="button" hidden>Pokaż więcej</button>
+    </section>
+  </main>
+</body>
+</html>

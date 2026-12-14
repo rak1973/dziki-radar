@@ -243,33 +243,44 @@ def _show_plan(plan):
     print(f"Liczba pozycji w katalogu roboczym: {len(plan['companies'])}. Pokrycie niepełne.")
 
 
+def collect_working(max_attempts, reference_dir=None):
+    """Pobierz i uzgodnij katalog roboczy w pamięci, z zachowaniem limitu prób."""
+    recovery = _recovery_inputs()
+    build_working(None, *recovery)
+    try:
+        key = _stored_key()
+    except (OSError, ValueError, RuntimeError, KeyError):
+        raise UniverseError('Nie można odczytać istniejącego klucza DPAPI dla tego konta.') from None
+    budget = Budget(max_attempts)
+    details = []
+    previous_key = os.environ.get('FMP_API_KEY')
+    os.environ['FMP_API_KEY'] = key
+    try:
+        report, snapshot = _collect(
+            budget, datetime.now(timezone.utc), _request, _download_directory, reference_dir,
+            details=details, verified_only=True,
+        )
+    finally:
+        if previous_key is None:
+            os.environ.pop('FMP_API_KEY', None)
+        else:
+            os.environ['FMP_API_KEY'] = previous_key
+    if any(summary['status'] not in ('complete', 'incomplete') or not summary['matched']
+           for summary in report['exchanges'].values()):
+        raise UniverseError('Nie uzyskano użytecznej odpowiedzi dla każdej giełdy.')
+    current = {'discrepancies': details, 'attempts': budget.attempts, 'attempt_limit': budget.limit}
+    plan = build_working(snapshot, *recovery, current=current, now=datetime.now(timezone.utc))
+    return snapshot, recovery, current, plan
+
+
 def _refresh(args):
     with _update_lock(_private_path('paumotu_recovery.lock')):
         with _update_lock(_private_path('paumotu_universe.lock')):
-            recovery = _recovery_inputs()
-            build_working(None, *recovery)
-            try:
-                os.environ['FMP_API_KEY'] = _stored_key()
-            except (OSError, ValueError, RuntimeError, KeyError):
-                raise UniverseError('Nie można odczytać istniejącego klucza DPAPI dla tego konta.') from None
-            budget = Budget(args.max_attempts)
-            details = []
-            try:
-                report, snapshot = _collect(
-                    budget, datetime.now(timezone.utc), _request, _download_directory, args.reference_dir,
-                    details=details, verified_only=True,
-                )
-            finally:
-                os.environ.pop('FMP_API_KEY', None)
-            print(f'Próby HTTP: {budget.attempts}/{budget.limit}')
-            for exchange, summary in report['exchanges'].items():
+            snapshot, recovery, current, plan = collect_working(args.max_attempts, args.reference_dir)
+            print(f"Próby HTTP: {current['attempts']}/{current['attempt_limit']}")
+            for exchange, summary in snapshot['exchanges'].items():
                 print(f"{exchange} — uzgodnione: {summary.get('matched', 0)}, stan: {summary['status']}")
-            if any(summary['status'] not in ('complete', 'incomplete') or not summary['matched']
-                   for summary in report['exchanges'].values()):
-                raise UniverseError('Nie uzyskano użytecznej odpowiedzi dla każdej giełdy. Zapis przerwany.')
-            current = {'discrepancies': details, 'attempts': budget.attempts, 'attempt_limit': budget.limit}
-            plan = build_working(snapshot, *recovery, current=current, now=datetime.now(timezone.utc))
-            print(f"Rozbieżności w bieżącym pobraniu: {len(details)}")
+            print(f"Rozbieżności w bieżącym pobraniu: {len(current['discrepancies'])}")
             _show_plan(plan)
             if input('Aby zapisać ten plan lokalnie, wpisz TAK: ').strip().upper() != 'TAK':
                 print('Zapis anulowany.')
