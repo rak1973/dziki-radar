@@ -10,7 +10,8 @@ function Set-PrivateAcl {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Folder lub plik prywatny jest przekierowany. Instalacja zostala przerwana.'
     }
-    $acl = Get-Acl -LiteralPath $Path
+    # Read only the DACL. Audit rules need SeSecurityPrivilege.
+    $acl = $item.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) {
         $acl.RemoveAccessRuleSpecific($rule)
@@ -26,7 +27,11 @@ function Set-PrivateAcl {
         )
         $acl.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    try {
+        $item.SetAccessControl($acl)
+    } catch {
+        throw ("Nie udalo sie ustawic uprawnien dostepu dla {0}: {1}" -f $item.Name, $_.Exception.Message)
+    }
 }
 
 try {
