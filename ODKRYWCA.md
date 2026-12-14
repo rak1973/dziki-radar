@@ -238,10 +238,9 @@ Wybierz zapisany plik `odkrywca_screening-….json` z folderu
 np. `TXG`, i rozwiń wiersz, aby zobaczyć notowania oraz uzasadnienie.
 Raport jest odczytywany przez przeglądarkę bez wysyłania pliku.
 
-Na istniejącej instalacji Windows zakładka wymaga przeniesienia
-`index.html`, `radar_local.py`, `odkrywca.html`, `odkrywca.css` i
-`odkrywca.js` do folderu `%LOCALAPPDATA%\DzikiRadar\program`.
-Po przeniesieniu uruchom Radar ponownie z dotychczasowego skrótu.
+Na Windows uruchom `Install-Radar.cmd` z rozpakowanej paczki.
+Instalator dodaje skrót **Dziki Odkrywca** na pulpicie. Zakładkę można
+również otworzyć przez stronę główną Radaru.
 
 ### Odświeżanie i ranking marży
 
