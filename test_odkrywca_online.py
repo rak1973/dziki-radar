@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fmp_client import FMPHTTPError
-from odkrywca_online import rank_candidates, run_online
+from odkrywca_online import STATEMENT_PAUSE_SECONDS, rank_candidates, run_online
 from test_odkrywca_margin import quarter
 
 
@@ -21,6 +21,17 @@ class OnlineRankingTests(unittest.TestCase):
         self.assertEqual(result['attempted'], 1)
         self.assertEqual(result['ranked'][0]['change_pp'], '20')
         self.assertEqual([row['reason'] for row in result['needs_data']], ['request_limit', 'ambiguous_symbol'])
+
+    def test_pauses_between_actual_statement_attempts_only(self):
+        calls = Mock()
+        calls.client.income_statement.return_value = []
+        queue = [candidate('a', 'A'), candidate('b'), candidate('c', 'C'), candidate('d', 'D')]
+        with patch('odkrywca_online.sleep', calls.sleep):
+            result = rank_candidates(queue, calls.client, 2)
+        self.assertEqual([entry[0] for entry in calls.mock_calls],
+                         ['client.income_statement', 'sleep', 'client.income_statement'])
+        calls.sleep.assert_called_once_with(STATEMENT_PAUSE_SECONDS)
+        self.assertEqual(result['attempted'], 2)
 
     def test_stops_after_provider_rate_limit(self):
         client = Mock()

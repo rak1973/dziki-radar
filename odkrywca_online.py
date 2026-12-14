@@ -1,8 +1,9 @@
 """Odświeżanie katalogu i ranking marży na żądanie z lokalnego Radaru."""
 
 import os
-from datetime import datetime, timezone
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from time import sleep
 
 from fmp_client import FMPClient, FMPConfigurationError, FMPError, FMPHTTPError
 from odkrywca_catalogue import EXCEPTIONS, _load_exceptions
@@ -13,6 +14,9 @@ from paumotu_integration import FIRST_RUN_LIMIT, WORKING, collect_working
 from paumotu_probe import _stored_key
 from paumotu_recovery import _read_optional
 from paumotu_universe import UniverseError, _private_path
+
+
+STATEMENT_PAUSE_SECONDS = 0.3
 
 
 @contextmanager
@@ -40,6 +44,8 @@ def rank_candidates(queue, client, limit):
         elif stopped or attempted >= limit:
             unavailable[issuer] = 'service_stopped' if stopped else 'request_limit'
         else:
+            if attempted:
+                sleep(STATEMENT_PAUSE_SECONDS)
             attempted += 1
             try:
                 statements[issuer] = client.income_statement(next(iter(symbols)), period='quarter', limit=2)

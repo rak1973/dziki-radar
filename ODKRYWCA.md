@@ -258,7 +258,9 @@ Polecenie lub plik `Otworz-Odkrywce.cmd` otwiera zakładkę bezpośrednio.
 Zostaw okno poleceń otwarte na czas pracy.
 Katalog z bieżącego pobrania jest uzgadniany z Nasdaq Trader w pamięci, a
 identyfikacja emitentów wykorzystuje lokalne dowody. Jedna próba pobrania
-dwóch kwartałów przypada na kandydata z jednoznacznym symbolem FMP. Gdy
+dwóch kwartałów przypada na kandydata z jednoznacznym symbolem FMP.
+Przerwa 0,3 s między próbami pobrania sprawozdań zostawia zapas wobec
+limitu planu Starter. Pełny przebieg może potrwać kilka minut. Gdy
 budżet jest zbyt mały, ranking obejmuje tylko sprawdzone spółki, a
 pozostałe mają osobny powód. Kolejność pobierania wynika z identyfikatora,
 więc częściowy ranking nie ocenia całej branży.
