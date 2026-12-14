@@ -252,10 +252,11 @@ istniejącego klucza FMP zabezpieczonego przez DPAPI:
 
 ```powershell
 $python = Join-Path $env:LOCALAPPDATA 'DzikiRadar\python\Scripts\python.exe'
-& $python -B .\radar_local.py view
+& $python -B .\radar_local.py discovery
 ```
 
-Z otwartej Rotacji kapitału przejdź do Radaru i kliknij **Odkrywca**.
+Polecenie lub plik `Otworz-Odkrywce.cmd` otwiera zakładkę bezpośrednio.
+Zostaw okno poleceń otwarte na czas pracy.
 Katalog z bieżącego pobrania jest uzgadniany z Nasdaq Trader w pamięci, a
 identyfikacja emitentów wykorzystuje lokalne dowody. Jedna próba pobrania
 dwóch kwartałów przypada na kandydata z jednoznacznym symbolem FMP. Gdy

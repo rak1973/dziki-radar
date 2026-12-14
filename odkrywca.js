@@ -254,6 +254,8 @@ online.addEventListener('submit', async event => {
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({limit, field: document.querySelector('#field').value,
                 label: document.querySelector('#label').value}),
+        }).catch(() => {
+            throw new Error('Brak połączenia z lokalnym Odkrywcą. Uruchom ponownie Otworz-Odkrywce.cmd i użyj nowej karty.');
         });
         const report = await response.json();
         if (!response.ok) throw new Error(report.error || 'Przesiew online nie powiódł się.');

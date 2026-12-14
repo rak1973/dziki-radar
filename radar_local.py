@@ -287,18 +287,27 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
-def _open_view(data):
+def _open_view(data, *, discovery=False):
     with _Viewer(data) as server:
         url = f'{server.origin}/sector-rotation.html#local={server.token}'
+        if discovery:
+            url = f'{server.origin}/odkrywca.html'
         if not webbrowser.open(url):
             raise LocalError("Nie udało się otworzyć domyślnej przeglądarki.")
+        if discovery:
+            print('Odkrywca dziala. Zostaw to okno otwarte. Aby zakonczyc, nacisnij Ctrl+C.')
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            return
         while time.monotonic() - server.last_activity < 120:
             server.handle_request()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['view', 'update', 'forget-key'])
+    parser.add_argument('action', choices=['view', 'discovery', 'update', 'forget-key'])
     action = parser.parse_args(argv).action
     if os.name != 'nt':
         print("Launcher jest przeznaczony dla Windows.", file=sys.stderr)
@@ -319,7 +328,7 @@ def main(argv=None):
             subprocess.Popen([str(pythonw), '-B', str(Path(__file__).resolve()), 'view'])
             print("Migawka została zapisana. Otwieram mapę.")
         else:
-            _open_view(data)
+            _open_view(data, discovery=action == 'discovery')
     except (LocalError, CalendarError, OSError, UnicodeError, EOFError) as error:
         message = str(error) if isinstance(error, (LocalError, CalendarError)) else "Nie można zakończyć operacji lokalnej."
         if action == 'view':
