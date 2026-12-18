@@ -1,6 +1,6 @@
 {
   "wersja_schematu": 2,
-  "aktualizacja": "2026-12-17T07:46:43.099214+00:00",
+  "aktualizacja": "2026-12-18T07:50:17.909213+00:00",
   "zrodlo": "SEC EDGAR; bezpłatny poziom bazowy",
   "spolki": {
     "IONQ": {
@@ -39,7 +39,7 @@
     },
     "RKLB": {
       "spolka": "RKLB",
-      "nazwa_sec": "ROCKET LAB CORP",
+      "nazwa_sec": "Rocket Lab Corporation",
       "cik": "0001819994",
       "status": "ok",
       "zrodlo": "SEC EDGAR Company Facts",
